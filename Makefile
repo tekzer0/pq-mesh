@@ -1,14 +1,14 @@
 # pq-mesh — post-quantum encrypted messaging for LoRa mesh radios
 CC      ?= cc
 CFLAGS  ?= -O2
-PQM_FLAGS = -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Isrc -Ithird_party/mlkem_native -Ithird_party/monocypher -Ithird_party/tiny_sha3
+PQM_FLAGS = -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Isrc -Ithird_party/mlkem-native/examples/monolithic_build/mlkem_native -Ithird_party/Monocypher/src -Ithird_party/tiny_sha3
 BUILD   ?= build/native
 RUN     ?=
-LIBSRC  = src/xwing.c src/pqm.c src/pqm_random_posix.c third_party/mlkem_native/mlkem_native.c \
-          third_party/monocypher/monocypher.c third_party/tiny_sha3/sha3.c
+LIBSRC  = src/xwing.c src/pqm.c src/pqm_random_posix.c third_party/mlkem-native/mlkem/mlkem_native.c \
+          third_party/Monocypher/src/monocypher.c third_party/tiny_sha3/sha3.c
 TESTS   = test_xwing test_pqm
 
-all: $(addprefix $(BUILD)/,$(TESTS)) $(BUILD)/pqm_bench
+all: third_party/.ok $(addprefix $(BUILD)/,$(TESTS)) $(BUILD)/pqm_bench
 
 $(BUILD)/%: tests/%.c $(LIBSRC) src/*.h
 	@mkdir -p $(BUILD)
@@ -17,6 +17,9 @@ $(BUILD)/%: tests/%.c $(LIBSRC) src/*.h
 $(BUILD)/pqm_bench: tools/pqm_bench.c $(LIBSRC) src/*.h
 	@mkdir -p $(BUILD)
 	$(CC) $(PQM_FLAGS) $(CFLAGS) -o $@ $< $(LIBSRC)
+
+third_party/.ok:
+	sh scripts/fetch-deps.sh && touch $@
 
 test: all
 	@for t in $(TESTS); do $(RUN) ./$(BUILD)/$$t || exit 1; done
@@ -27,4 +30,7 @@ riscv64:
 
 clean:
 	rm -rf build
+
+distclean: clean
+	rm -rf third_party tests/xwing_vectors.h
 .PHONY: all test riscv64 clean

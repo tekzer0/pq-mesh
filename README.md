@@ -90,9 +90,11 @@ confirm = Poly1305 tag of XChaCha20-Poly1305(k_b2a, nonce = 2^64-1, ad = th, "")
 ## Building
 
 ```
-make test       # native
+make test       # native; first run fetches pinned, audited dependencies (scripts/fetch-deps.sh)
 make riscv64    # needs riscv64-linux-gnu-gcc + qemu-riscv64-static
 ```
+
+Nothing third-party is vendored here. `scripts/fetch-deps.sh` clones each upstream at a pinned commit, so you can see exactly what you are trusting.
 
 ## Credits and licenses
 

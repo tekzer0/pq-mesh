@@ -16,6 +16,6 @@ echo "Fetching dependencies:"
 fetch mlkem-native https://github.com/pq-code-package/mlkem-native.git 0f69241
 fetch Monocypher   https://github.com/LoupVaillant/Monocypher.git     d577baf
 fetch tiny_sha3    https://github.com/mjosaarinen/tiny_sha3.git       dcbb319
-fetch xwing-draft  https://github.com/dconnolly/draft-connolly-cfrg-xwing-kem.git HEAD
+fetch xwing-draft  https://github.com/dconnolly/draft-connolly-cfrg-xwing-kem.git 984c2f7
 python3 scripts/gen_vectors.py third_party/xwing-draft/spec/test-vectors.json tests/xwing_vectors.h
 echo "Done. Now run: make test   (or: make riscv64)"

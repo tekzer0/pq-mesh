@@ -14,6 +14,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define XWING_SK_BYTES 32   /* decapsulation key = 32-byte seed   */
 #define XWING_PK_BYTES 1216 /* ML-KEM-768 pk (1184) || X25519 (32) */
 #define XWING_CT_BYTES 1120 /* ML-KEM-768 ct (1088) || X25519 (32) */
@@ -36,4 +40,7 @@ int xwing_decaps(uint8_t ss[XWING_SS_BYTES], const uint8_t ct[XWING_CT_BYTES],
 /* Platform RNG hook: return 0 on success. */
 int pqm_randombytes(uint8_t *out, size_t len);
 
+#ifdef __cplusplus
+}
+#endif
 #endif

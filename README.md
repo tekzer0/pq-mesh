@@ -82,7 +82,8 @@ confirm = Poly1305 tag of XChaCha20-Poly1305(k_b2a, nonce = 2^64-1, ad = th, "")
 
 ## Roadmap
 
-1. **ESP32-C6 firmware (RISC-V).** Run pq-mesh on M5Stack Unit C6L nodes (ESP32-C6 + SX1262) and carry frames as a Meshtastic private-app port, so it travels over existing public meshes without changing them.
+1. **ESP32-C6 firmware (RISC-V)**, *in progress:* [`firmware/unit-c6l`](firmware/unit-c6l) runs the whole stack on M5Stack Unit C6L nodes (ESP32-C6 + SX1262). It builds today, and on-air testing starts when the hardware arrives.
+1b. **Meshtastic transport.** Carry pq-mesh frames over a Meshtastic private-app port, so it travels across existing public meshes without changing them.
 2. **Desktop bridge.** Talk to any Meshtastic node over USB from Linux. This is the path to running on the Librem 5 v2.
 3. **Librem 5 v2 app (RISC-V, PureOS).** A phone client that pairs with a LoRa node, so that with the cellular kill switch **off** you can still message privately over the mesh, with no carrier, no cloud and no metadata at a provider.
 4. Over-the-air contact exchange, hidden caller ID, rekeying, and an external review.

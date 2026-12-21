@@ -31,6 +31,10 @@
 
 #include "xwing.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define PQM_VERSION 1
 #define PQM_KEYID_BYTES 8
 #define PQM_HS1_BYTES (PQM_KEYID_BYTES + XWING_PK_BYTES + XWING_CT_BYTES) /* 2344 */
@@ -45,7 +49,7 @@
 #define PQM_MAX_MSG (PQM_MAX_FRAGS * PQM_CHUNK)
 #define PQM_REASM_SLOTS 4
 
-enum { PQM_T_HS1 = 1, PQM_T_HS2 = 2, PQM_T_DATA = 3 };
+enum { PQM_T_HS1 = 1, PQM_T_HS2 = 2, PQM_T_DATA = 3, PQM_T_ANNOUNCE = 4 /* public key broadcast */ };
 
 enum {
   PQM_OK = 0,
@@ -121,4 +125,7 @@ int pqm_reasm_feed(pqm_reasm *r, const uint8_t *frame, size_t len, uint8_t *type
 /* Which fragments are still missing (bit set = missing), for selective re-requests. */
 uint32_t pqm_reasm_missing(const pqm_reasm *r, uint32_t msg_id);
 
+#ifdef __cplusplus
+}
+#endif
 #endif

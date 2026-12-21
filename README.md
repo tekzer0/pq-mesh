@@ -1,0 +1,103 @@
+# pq-mesh
+
+**Post-quantum encrypted, mutually authenticated messaging for off-grid LoRa mesh radios. Built and tested on RISC-V.**
+
+LoRa mesh networks like Meshtastic and MeshCore keep people talking when cell towers and the internet are down, censored or watched. Today their encryption rests on elliptic curves, which a large quantum computer would break. Anyone recording mesh traffic now could read it later ("harvest now, decrypt later").
+
+pq-mesh adds a post-quantum layer that fits through radio packets of about 200 bytes:
+
+- **Hybrid key exchange:** [X-Wing](https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/) (ML-KEM-768 + X25519), the general-purpose hybrid KEM being standardized at the IETF. If either algorithm holds, the session holds.
+- **Mutual authentication with forward secrecy** in two messages, using only KEMs (the "KK" pattern from post-quantum Noise and KEMTLS research). No signatures, because ML-DSA signatures would add about 2.4 KB of airtime per handshake.
+- **Fragmentation built for mesh radio.** It survives packet loss, reordering and the duplicate floods that mesh rebroadcasting causes, and it supports selective re-requests of missing pieces.
+- **Small messages after setup:** 24 bytes of overhead per message (XChaCha20-Poly1305), plus a 64-message replay window.
+- **Plain C11 with no heap allocation,** so it can run on microcontrollers.
+
+> **Status: experimental, unaudited.** This project defines **no new cryptographic primitives**. It combines standardized, independently audited building blocks. The handshake composition is mine and has not been reviewed by a third party yet. Do not trust it with your life until it has been.
+
+## Proof it works
+
+```
+$ make riscv64        # cross-compiles for 64-bit RISC-V and runs every test under QEMU
+X-Wing IETF vector 0: PASS
+X-Wing IETF vector 1: PASS
+X-Wing IETF vector 2: PASS
+random round-trips + tamper rejection: PASS
+1. Handshake over a lossy, reordering, duplicating mesh ........ PASS
+2. Encrypted messages, both directions, out of order ........... PASS
+3. Man-in-the-middle: attacker answers pretending to be bob .... detected
+4. Impersonation: attacker claims to be alice .................. detected
+5. Unknown callers and corrupted handshakes .................... refused
+6. Reassembly robustness ....................................... PASS
+ALL TESTS PASSED (0 failures)
+```
+
+The X-Wing implementation matches the **official test vectors** from the IETF draft byte for byte, on both x86-64 and RISC-V.
+
+`make test` runs the same suite natively. `build/*/pqm_bench` prints CPU cost and the airtime budget.
+
+## What it costs on the air
+
+| | Size | Packets (200 B) |
+|---|---|---|
+| HS1 (caller → callee) | 2,344 B | 13 |
+| HS2 (callee → caller) | 2,256 B | 12 |
+| Each message afterward | text + 24 B | usually 1 |
+
+That's about 4 s of airtime on Meshtastic ShortFast, about 11 s on MediumFast and about 36 s on LongFast. A handshake happens once per contact, and sessions can last for days, after which every message is roughly the size of a normal mesh message. The CPU work is about 2 ms for both sides together on a desktop.
+
+## Protocol
+
+```
+A (caller, knows pk_B)                               B (knows pk_A from contacts)
+(pk_e, sk_e) <- X-Wing.KeyGen()          # fresh, ephemeral
+(ct1, ss1)   <- X-Wing.Encaps(pk_B)
+HS1 = keyid(pk_A) || pk_e || ct1   ------------->    ss1 <- Decaps(ct1, sk_B)
+                                                     (ct2, ss2) <- Encaps(pk_e)
+                                                     (ct3, ss3) <- Encaps(pk_A)
+                                   <-------------    HS2 = ct2 || ct3 || confirm
+ss2 <- Decaps(ct2, sk_e); ss3 <- Decaps(ct3, sk_A); erase sk_e
+
+th      = SHA3-256("pqm-v1-th" || pk_A || pk_B || SHA3-256(HS1) || ct2 || ct3)
+k_a2b || k_b2a = SHAKE256("pqm-v1-keys" || ss1 || ss2 || ss3 || th, 64)
+confirm = Poly1305 tag of XChaCha20-Poly1305(k_b2a, nonce = 2^64-1, ad = th, "")
+```
+
+| Property | Why |
+|---|---|
+| B is authenticated | only the holder of sk_B can recover ss1 |
+| A is authenticated | only the holder of sk_A can recover ss3, so A's first message proves it |
+| Forward secrecy | ss2 depends on sk_e, which is erased right after the handshake |
+| Post-quantum + classical | every secret is X-Wing: ML-KEM-768 **and** X25519 |
+| Transcript binding | both identities and every ciphertext feed the key schedule |
+
+**Identity check:** each identity has a 128-bit safety number (for example `22A9-D89A-CBA8-36FB-…`). Compare it in person or over a trusted channel once, just as you would in Signal.
+
+## Known limitations (v0.1)
+
+- Long-term keys are exchanged out of band. Over-the-air contact exchange with fingerprint confirmation is next.
+- The caller's 8-byte key ID is visible in HS1, so an observer can link handshakes to a caller. Encrypting it is on the roadmap.
+- There's no automatic rekeying yet. A session should be replaced well before 2^64 messages, which in practice means "periodically".
+- There's no side-channel hardening beyond what the underlying libraries provide (mlkem-native and Monocypher are constant time).
+- It hasn't had an independent review. **Reviews and attacks are welcome. Please open an issue.**
+
+## Roadmap
+
+1. **ESP32-C6 firmware (RISC-V).** Run pq-mesh on M5Stack Unit C6L nodes (ESP32-C6 + SX1262) and carry frames as a Meshtastic private-app port, so it travels over existing public meshes without changing them.
+2. **Desktop bridge.** Talk to any Meshtastic node over USB from Linux. This is the path to running on the Librem 5 v2.
+3. **Librem 5 v2 app (RISC-V, PureOS).** A phone client that pairs with a LoRa node, so that with the cellular kill switch **off** you can still message privately over the mesh, with no carrier, no cloud and no metadata at a provider.
+4. Over-the-air contact exchange, hidden caller ID, rekeying, and an external review.
+
+## Building
+
+```
+make test       # native
+make riscv64    # needs riscv64-linux-gnu-gcc + qemu-riscv64-static
+```
+
+## Credits and licenses
+
+- pq-mesh code: MIT © 2026 Aaron Corbitt (@tekzer0)
+- [mlkem-native](https://github.com/pq-code-package/mlkem-native) (ML-KEM, formally verified C), Apache-2.0 / ISC / MIT
+- [Monocypher](https://github.com/LoupVaillant/Monocypher) (X25519, XChaCha20-Poly1305), BSD-2 / CC0
+- [tiny_sha3](https://github.com/mjosaarinen/tiny_sha3) (SHA3 / SHAKE), MIT
+- X-Wing test vectors from the draft authors (Connolly, Schwabe, Westerbaan)

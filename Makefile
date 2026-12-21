@@ -1,0 +1,30 @@
+# pq-mesh — post-quantum encrypted messaging for LoRa mesh radios
+CC      ?= cc
+CFLAGS  ?= -O2
+PQM_FLAGS = -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Isrc -Ithird_party/mlkem_native -Ithird_party/monocypher -Ithird_party/tiny_sha3
+BUILD   ?= build/native
+RUN     ?=
+LIBSRC  = src/xwing.c src/pqm.c src/pqm_random_posix.c third_party/mlkem_native/mlkem_native.c \
+          third_party/monocypher/monocypher.c third_party/tiny_sha3/sha3.c
+TESTS   = test_xwing test_pqm
+
+all: $(addprefix $(BUILD)/,$(TESTS)) $(BUILD)/pqm_bench
+
+$(BUILD)/%: tests/%.c $(LIBSRC) src/*.h
+	@mkdir -p $(BUILD)
+	$(CC) $(PQM_FLAGS) $(CFLAGS) -o $@ $< $(LIBSRC)
+
+$(BUILD)/pqm_bench: tools/pqm_bench.c $(LIBSRC) src/*.h
+	@mkdir -p $(BUILD)
+	$(CC) $(PQM_FLAGS) $(CFLAGS) -o $@ $< $(LIBSRC)
+
+test: all
+	@for t in $(TESTS); do $(RUN) ./$(BUILD)/$$t || exit 1; done
+
+# Cross-build for 64-bit RISC-V Linux (same ISA family as the Librem 5 v2) and run under QEMU.
+riscv64:
+	$(MAKE) CC=riscv64-linux-gnu-gcc CFLAGS="-O2 -static" BUILD=build/riscv64 RUN=qemu-riscv64-static test
+
+clean:
+	rm -rf build
+.PHONY: all test riscv64 clean

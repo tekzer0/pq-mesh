@@ -33,4 +33,16 @@ clean:
 
 distclean: clean
 	rm -rf third_party tests/xwing_vectors.h
-.PHONY: all test riscv64 clean
+# Shared library for scripting (the Meshtastic bridge uses it through ctypes).
+CORESRC = src/xwing.c src/pqm.c src/pqm_ffi.c third_party/mlkem-native/mlkem/mlkem_native.c \
+          third_party/Monocypher/src/monocypher.c third_party/tiny_sha3/sha3.c
+lib: third_party/.ok
+	@mkdir -p build/lib
+	$(CC) $(PQM_FLAGS) -O2 -fPIC -shared -o build/lib/libpqm.so $(CORESRC) src/pqm_random_posix.c
+
+# Windows DLL, cross-compiled with MinGW-w64.
+dll: third_party/.ok
+	@mkdir -p build/lib
+	x86_64-w64-mingw32-gcc $(PQM_FLAGS) -O2 -shared -static-libgcc -Wl,--export-all-symbols -o build/lib/pqm.dll $(CORESRC) src/pqm_random_win.c -lbcrypt
+
+.PHONY: all test riscv64 clean distclean lib dll

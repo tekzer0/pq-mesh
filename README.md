@@ -9,7 +9,7 @@ pq-mesh adds a post-quantum layer that fits through radio packets of about 200 b
 - **Hybrid key exchange:** [X-Wing](https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/) (ML-KEM-768 + X25519), the general-purpose hybrid KEM being standardized at the IETF. If either algorithm holds, the session holds.
 - **Mutual authentication with forward secrecy** in two messages, using only KEMs (the "KK" pattern from post-quantum Noise and KEMTLS research). No signatures, because ML-DSA signatures would add about 2.4 KB of airtime per handshake.
 - **Fragmentation built for mesh radio.** It survives packet loss, reordering and the duplicate floods that mesh rebroadcasting causes, and it supports selective re-requests of missing pieces.
-- **Small messages after setup:** 24 bytes of overhead per message (XChaCha20-Poly1305), plus a 64-message replay window.
+- **Small messages after setup:** 24 bytes of overhead per message (XChaCha20-Poly1305) plus a 4-byte tag per packet, with a 64-message replay window.
 - **Plain C11 with no heap allocation,** so it can run on microcontrollers.
 
 > **Status: experimental, unaudited.** This project defines **no new cryptographic primitives**. It combines standardized, independently audited building blocks. The handshake composition is mine and has not been reviewed by a third party yet. Do not trust it with your life until it has been.
@@ -29,7 +29,10 @@ random round-trips + tamper rejection: PASS
 5. Unknown callers and corrupted handshakes .................... refused
 6. Reassembly robustness ....................................... PASS
 ALL TESTS PASSED (0 failures)
+ALL LINK TESTS PASSED (0 failures)
 ```
+
+`tests/test_link.c` replays real attacks: forged and recorded handshakes against a live session, poisoned and junk fragments, junk answers, and both sides calling at once.
 
 The X-Wing implementation matches the **official test vectors** from the IETF draft byte for byte, on both x86-64 and RISC-V.
 
@@ -41,7 +44,8 @@ The X-Wing implementation matches the **official test vectors** from the IETF dr
 |---|---|---|
 | HS1 (caller → callee) | 2,344 B | 13 |
 | HS2 (callee → caller) | 2,256 B | 12 |
-| Each message afterward | text + 24 B | usually 1 |
+| Caller's automatic proof | 24 B + 4 B | 1 |
+| Each message afterward | text + 24 B, + 4 B per packet | usually 1 |
 
 That's about 4 s of airtime on Meshtastic ShortFast, about 11 s on MediumFast and about 36 s on LongFast. A handshake happens once per contact, and sessions can last for days, after which every message is roughly the size of a normal mesh message. The CPU work is about 2 ms for both sides together on a desktop.
 
@@ -58,7 +62,7 @@ HS1 = keyid(pk_A) || pk_e || ct1   ------------->    ss1 <- Decaps(ct1, sk_B)
 ss2 <- Decaps(ct2, sk_e); ss3 <- Decaps(ct3, sk_A); erase sk_e
 
 th      = SHA3-256("pqm-v1-th" || pk_A || pk_B || SHA3-256(HS1) || ct2 || ct3)
-k_a2b || k_b2a = SHAKE256("pqm-v1-keys" || ss1 || ss2 || ss3 || th, 64)
+k_a2b || k_b2a || f_a2b || f_b2a = SHAKE256("pqm-v1-keys" || ss1 || ss2 || ss3 || th, 128)
 confirm = Poly1305 tag of XChaCha20-Poly1305(k_b2a, nonce = 2^64-1, ad = th, "")
 ```
 
@@ -70,9 +74,16 @@ confirm = Poly1305 tag of XChaCha20-Poly1305(k_b2a, nonce = 2^64-1, ad = th, "")
 | Post-quantum + classical | every secret is X-Wing: ML-KEM-768 **and** X25519 |
 | Transcript binding | both identities and every ciphertext feed the key schedule |
 
+**On the air (`src/pqm_link.c`):** an incoming handshake never touches a working session. It is staged, and replaces the old session only after the caller proves itself with one valid message, which the caller sends automatically. Every data packet carries a 4-byte keyed BLAKE2b tag (keys `f_*`) over its header and chunk, so forged packets are dropped before reassembly.
+
+**Security profile:** ML-KEM-768 is NIST Level 3, combined with X25519. This is not a CNSA 2.0 profile, which calls for ML-KEM-1024. X-Wing is fixed to ML-KEM-768, so a Level 5 variant would need a different KEM construction.
+
 **Identity check:** each identity has a 128-bit safety number (for example `22A9-D89A-CBA8-36FB-…`). Compare it in person or over a trusted channel once, just as you would in Signal.
 
-## Known limitations (v0.1)
+## Known limitations
+
+- **Handshake denial of service:** anyone who knows two contacts' public keys can forge an HS1 that makes the callee answer with 12 packets. It can't create a session or disturb one, but it burns airtime. This is the next fix.
+- A heavy flood of junk packets at the very start of a handshake can still crowd it out.
 
 - Long-term keys are exchanged out of band. Over-the-air contact exchange with fingerprint confirmation is next.
 - The caller's 8-byte key ID is visible in HS1, so an observer can link handshakes to a caller. Encrypting it is on the roadmap.

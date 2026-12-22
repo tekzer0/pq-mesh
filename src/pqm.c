@@ -57,7 +57,7 @@ static void transcript(uint8_t th[32], const uint8_t pk_a[XWING_PK_BYTES],
 
 static void derive(pqm_session *s, const uint8_t ss1[32], const uint8_t ss2[32],
                    const uint8_t ss3[32], const uint8_t th[32]) {
-  uint8_t okm[64];
+  uint8_t okm[128];
   sha3_ctx_t c;
   shake256_init(&c);
   shake_update(&c, KEY_LABEL, sizeof KEY_LABEL - 1);
@@ -66,14 +66,18 @@ static void derive(pqm_session *s, const uint8_t ss1[32], const uint8_t ss2[32],
   shake_update(&c, ss3, 32);
   shake_update(&c, th, 32);
   shake_xof(&c);
-  shake_out(&c, okm, 64);
-  /* okm[0..31] = A->B, okm[32..63] = B->A */
+  shake_out(&c, okm, sizeof okm);
+  /* okm = message keys A->B, B->A, then frame-tag keys A->B, B->A */
   if (s->role == 0) {
     memcpy(s->k_send, okm, 32);
     memcpy(s->k_recv, okm + 32, 32);
+    memcpy(s->f_send, okm + 64, 32);
+    memcpy(s->f_recv, okm + 96, 32);
   } else {
     memcpy(s->k_send, okm + 32, 32);
     memcpy(s->k_recv, okm, 32);
+    memcpy(s->f_send, okm + 96, 32);
+    memcpy(s->f_recv, okm + 64, 32);
   }
   memcpy(s->sid, th, 4);
   s->send_ctr = 0;
@@ -125,7 +129,7 @@ int pqm_respond(pqm_session *s, const pqm_identity *me, const uint8_t peer_pk[XW
   uint8_t *ct2 = hs2, *ct3 = hs2 + XWING_CT_BYTES, *confirm = hs2 + 2 * XWING_CT_BYTES;
   uint8_t ss1[32], ss2[32], ss3[32], h1[32], th[32], n[24];
 
-  xwing_decaps(ss1, ct1, me->sk);
+  if (xwing_decaps(ss1, ct1, me->sk)) return PQM_ERR_AUTH;
   if (xwing_encaps(ct2, ss2, pk_e)) return PQM_ERR_RNG;
   if (xwing_encaps(ct3, ss3, peer_pk)) return PQM_ERR_RNG;
   sha3(hs1, PQM_HS1_BYTES, h1, 32);
@@ -147,8 +151,8 @@ int pqm_finish(pqm_session *s, const uint8_t hs2[PQM_HS2_BYTES]) {
   const uint8_t *ct2 = hs2, *ct3 = hs2 + XWING_CT_BYTES, *confirm = hs2 + 2 * XWING_CT_BYTES;
   uint8_t ss2[32], ss3[32], th[32], n[24];
 
-  xwing_decaps(ss2, ct2, s->eph_sk);
-  xwing_decaps(ss3, ct3, s->me->sk);
+  int bad = xwing_decaps(ss2, ct2, s->eph_sk);
+  bad |= xwing_decaps(ss3, ct3, s->me->sk);
   transcript(th, s->me->pk, s->peer_pk, s->h1, ct2, ct3);
   derive(s, s->ss1, ss2, ss3, th);
   crypto_wipe(ss2, 32);
@@ -157,7 +161,7 @@ int pqm_finish(pqm_session *s, const uint8_t hs2[PQM_HS2_BYTES]) {
   crypto_wipe(s->eph_sk, sizeof s->eph_sk); /* forward secrecy: ephemeral key is gone */
 
   nonce_from_ctr(n, CONFIRM_CTR);
-  if (crypto_aead_unlock(NULL, confirm, s->k_recv, n, th, 32, NULL, 0) != 0) {
+  if (crypto_aead_unlock(NULL, confirm, s->k_recv, n, th, 32, NULL, 0) != 0 || bad) {
     pqm_session_wipe(s);
     return PQM_ERR_AUTH;
   }
@@ -181,6 +185,12 @@ int pqm_seal(pqm_session *s, const uint8_t *pt, size_t len, uint8_t *out, size_t
   return PQM_OK;
 }
 
+static int seen(const pqm_session *s, uint64_t ctr) { /* 64-message sliding window */
+  if (!s->recv_top || ctr >= s->recv_top) return 0;
+  uint64_t back = s->recv_top - 1 - ctr;
+  return back >= 64 || ((s->recv_window >> back) & 1);
+}
+
 int pqm_open(pqm_session *s, const uint8_t *in, size_t len, uint8_t *out, size_t *out_len) {
   if (s->state != ST_ESTABLISHED) return PQM_ERR_STATE;
   if (len < PQM_DATA_OVERHEAD) return PQM_ERR_ARG;
@@ -188,11 +198,7 @@ int pqm_open(pqm_session *s, const uint8_t *in, size_t len, uint8_t *out, size_t
   for (int i = 0; i < 8; i++) ctr |= (uint64_t)in[i] << (8 * i);
   if (ctr == CONFIRM_CTR) return PQM_ERR_AUTH;
 
-  /* 64-message sliding replay window: mesh floods deliver duplicates and out of order. */
-  if (s->recv_top && ctr < s->recv_top) {
-    uint64_t back = s->recv_top - 1 - ctr;
-    if (back >= 64 || (s->recv_window >> back) & 1) return PQM_ERR_REPLAY;
-  }
+  if (seen(s, ctr)) return PQM_ERR_REPLAY; /* mesh floods deliver duplicates, out of order */
 
   size_t pt_len = len - PQM_DATA_OVERHEAD;
   uint8_t n[24], ad[sizeof DATA_AD - 1 + 4];
@@ -239,6 +245,14 @@ int pqm_fragment(uint8_t type, uint32_t msg_id, const uint8_t *msg, size_t len,
   return (int)count;
 }
 
+/* Fragments held, or 0 once a slot has gone quiet, so abandoned messages don't hog space. */
+static int progress(const pqm_reasm *r, const pqm_reasm_slot *s) {
+  int n = 0;
+  if (r->clock - s->age > 96) return 0;
+  for (uint32_t h = s->have; h; h &= h - 1) n++;
+  return n;
+}
+
 static pqm_reasm_slot *find_slot(pqm_reasm *r, uint32_t id, int create) {
   pqm_reasm_slot *victim = NULL;
   for (int i = 0; i < PQM_REASM_SLOTS; i++)
@@ -247,7 +261,9 @@ static pqm_reasm_slot *find_slot(pqm_reasm *r, uint32_t id, int create) {
   for (int i = 0; i < PQM_REASM_SLOTS; i++) {
     pqm_reasm_slot *c = &r->slot[i];
     if (!c->used) { victim = c; break; }
-    if (!victim || c->age < victim->age) victim = c; /* evict least recently touched */
+    if (!victim || progress(r, c) < progress(r, victim) ||
+        (progress(r, c) == progress(r, victim) && c->age < victim->age))
+      victim = c; /* evict the least complete, then the oldest: junk evicts junk */
   }
   memset(victim, 0, offsetof(pqm_reasm_slot, buf));
   victim->used = 1;
@@ -255,16 +271,11 @@ static pqm_reasm_slot *find_slot(pqm_reasm *r, uint32_t id, int create) {
   return victim;
 }
 
-int pqm_reasm_feed(pqm_reasm *r, const uint8_t *f, size_t len, uint8_t *type, uint32_t *msg_id,
-                   const uint8_t **msg, size_t *msg_len) {
-  if (len <= PQM_FRAME_HDR || len > PQM_MTU || f[0] != 'Q' || (f[1] >> 4) != PQM_VERSION)
-    return PQM_ERR_ARG;
-  uint8_t t = f[1] & 15, idx = f[6], count = f[7];
+static int reasm_add(pqm_reasm *r, uint8_t t, uint32_t id, uint8_t idx, uint8_t count,
+                     const uint8_t *chunk, size_t n, size_t full_chunk, const uint8_t **msg,
+                     size_t *msg_len) {
   if (count == 0 || count > PQM_MAX_FRAGS || idx >= count) return PQM_ERR_ARG;
-  size_t n = len - PQM_FRAME_HDR;
-  if (idx + 1 < count && n != PQM_CHUNK) return PQM_ERR_ARG;
-  uint32_t id = (uint32_t)f[2] | (uint32_t)f[3] << 8 | (uint32_t)f[4] << 16 | (uint32_t)f[5] << 24;
-
+  if (n == 0 || n > full_chunk || (idx + 1 < count && n != full_chunk)) return PQM_ERR_ARG;
   pqm_reasm_slot *s = find_slot(r, id, 1);
   if (s->count == 0) {
     s->count = count;
@@ -274,18 +285,83 @@ int pqm_reasm_feed(pqm_reasm *r, const uint8_t *f, size_t len, uint8_t *type, ui
   }
   s->age = ++r->clock;
   if (!((s->have >> idx) & 1)) {
-    memcpy(s->buf + (size_t)idx * PQM_CHUNK, f + PQM_FRAME_HDR, n);
+    memcpy(s->buf + (size_t)idx * full_chunk, chunk, n);
     s->have |= 1u << idx;
     if (idx + 1 == count) s->last_len = n;
   }
   uint32_t full = count == 32 ? 0xFFFFFFFFu : ((1u << count) - 1);
   if (s->have != full) return 0;
-  *type = s->type;
-  *msg_id = s->msg_id;
   *msg = s->buf;
-  *msg_len = (size_t)(count - 1) * PQM_CHUNK + s->last_len;
+  *msg_len = (size_t)(count - 1) * full_chunk + s->last_len;
   s->used = 0;
   return 1;
+}
+
+static uint32_t rd32(const uint8_t *p) {
+  return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+int pqm_reasm_feed(pqm_reasm *r, const uint8_t *f, size_t len, uint8_t *type, uint32_t *msg_id,
+                   const uint8_t **msg, size_t *msg_len) {
+  if (len <= PQM_FRAME_HDR || len > PQM_MTU || f[0] != 'Q' || (f[1] >> 4) != PQM_VERSION)
+    return PQM_ERR_ARG;
+  *type = f[1] & 15;
+  *msg_id = rd32(f + 2);
+  return reasm_add(r, *type, *msg_id, f[6], f[7], f + PQM_FRAME_HDR, len - PQM_FRAME_HDR,
+                   PQM_CHUNK, msg, msg_len);
+}
+
+static void frame_tag(uint8_t tag[PQM_FTAG], const uint8_t key[32], const uint8_t *frame,
+                      const uint8_t *chunk, size_t n) {
+  crypto_blake2b_ctx c;
+  crypto_blake2b_keyed_init(&c, 32, key, 32);
+  crypto_blake2b_update(&c, frame, PQM_FRAME_HDR);
+  crypto_blake2b_update(&c, chunk, n);
+  uint8_t h[32];
+  crypto_blake2b_final(&c, h);
+  memcpy(tag, h, PQM_FTAG);
+}
+
+int pqm_fragment_data(const pqm_session *s, const uint8_t *msg, size_t len, pqm_emit_fn emit,
+                      void *ctx) {
+  if (s->state != ST_ESTABLISHED) return PQM_ERR_STATE;
+  if (len < PQM_DATA_OVERHEAD || len > PQM_MAX_FRAGS * PQM_DCHUNK) return PQM_ERR_ARG;
+  size_t count = (len + PQM_DCHUNK - 1) / PQM_DCHUNK;
+  uint8_t f[PQM_MTU];
+  for (size_t i = 0; i < count; i++) {
+    size_t off = i * PQM_DCHUNK, n = len - off < PQM_DCHUNK ? len - off : PQM_DCHUNK;
+    f[0] = 'Q';
+    f[1] = (uint8_t)((PQM_VERSION << 4) | PQM_T_DATA);
+    memcpy(f + 2, msg, 4); /* low half of the message counter */
+    f[6] = (uint8_t)i;
+    f[7] = (uint8_t)count;
+    memcpy(f + PQM_FRAME_HDR + PQM_FTAG, msg + off, n);
+    frame_tag(f + PQM_FRAME_HDR, s->f_send, f, msg + off, n);
+    emit(f, PQM_FRAME_HDR + PQM_FTAG + n, ctx);
+  }
+  return (int)count;
+}
+
+int pqm_reasm_feed_data(pqm_reasm *r, const pqm_session *s, const uint8_t *f, size_t len,
+                        const uint8_t **msg, size_t *msg_len) {
+  const size_t hdr = PQM_FRAME_HDR + PQM_FTAG;
+  if (s->state != ST_ESTABLISHED) return PQM_ERR_STATE;
+  if (len <= hdr || len > PQM_MTU || f[0] != 'Q' || f[1] != ((PQM_VERSION << 4) | PQM_T_DATA))
+    return PQM_ERR_ARG;
+  uint8_t tag[PQM_FTAG], diff = 0;
+  frame_tag(tag, s->f_recv, f, f + hdr, len - hdr);
+  for (int i = 0; i < PQM_FTAG; i++) diff |= tag[i] ^ f[PQM_FRAME_HDR + i];
+  if (diff) return PQM_ERR_AUTH;
+
+  /* Rebuild the 64-bit counter nearest to the window, and drop frames of messages we
+     already have, so recorded traffic can't be replayed to fill the buffer. */
+  uint32_t lo = rd32(f + 2);
+  uint64_t ctr = (s->recv_top & ~(uint64_t)0xFFFFFFFFu) | lo;
+  if (ctr > s->recv_top && ctr - s->recv_top > 0x80000000u && ctr >> 32) ctr -= (uint64_t)1 << 32;
+  else if (ctr < s->recv_top && s->recv_top - ctr > 0x80000000u) ctr += (uint64_t)1 << 32;
+  if (seen(s, ctr)) return PQM_ERR_REPLAY;
+  return reasm_add(r, PQM_T_DATA, lo ^ rd32(s->sid), f[6], f[7], f + hdr, len - hdr, PQM_DCHUNK,
+                   msg, msg_len);
 }
 
 uint32_t pqm_reasm_missing(const pqm_reasm *r, uint32_t msg_id) {

@@ -23,6 +23,7 @@ import ctypes as C
 import json
 import os
 import queue
+import random
 import secrets
 import sys
 import threading
@@ -31,16 +32,15 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 
-# ---- constants mirrored from src/pqm.h / src/xwing.h ----
-PK_BYTES, CT_BYTES = 1216, 1120
-KEYID_BYTES = 8
-HS1_BYTES = KEYID_BYTES + PK_BYTES + CT_BYTES
-HS2_BYTES = 2 * CT_BYTES + 16
-DATA_OVERHEAD = 24
-MTU, FRAME_HDR = 200, 8
-MAX_MSG = 32 * (MTU - FRAME_HDR)
+# ---- constants mirrored from src/pqm.h / src/pqm_link.h ----
+PK_BYTES = 1216
+HS1_BYTES = 2344
 T_HS1, T_HS2, T_DATA, T_ANNOUNCE = 1, 2, 3, 4
-OK, ERR_AUTH, ERR_REPLAY = 0, -3, -4
+MAX_TEXT = 32 * 188 - 24
+OK = 0
+(EV_NONE, EV_ANNOUNCE, EV_CALL_ANSWERED, EV_CALL_REPEATED, EV_UP_CALLER, EV_UP_CALLEE, EV_MESSAGE,
+ EV_UNKNOWN_CALLER, EV_BAD_HANDSHAKE, EV_BAD_DATA) = range(10)
+PROTOCOL = 2
 PRIVATE_APP = 256
 
 
@@ -57,183 +57,142 @@ def load_lib(path=None):
     else:
         sys.exit("Can't find the pq-mesh library. Run `make lib` (Linux) or put pqm.dll next to this script.")
     P, S = C.c_void_p, C.c_size_t
+    if lib.pqm_ffi_version() != PROTOCOL:
+        sys.exit("The pq-mesh library is a different version from this script. Rebuild it (make lib / make dll).")
+    lib.EMIT = C.CFUNCTYPE(None, P, S, P)
     sig = {
-        "pqm_ffi_identity_size": ([], S), "pqm_ffi_session_size": ([], S), "pqm_ffi_reasm_size": ([], S),
+        "pqm_ffi_identity_size": ([], S), "pqm_ffi_link_size": ([], S),
         "pqm_ffi_identity_from_seed": ([P, P], C.c_int), "pqm_ffi_identity_pk": ([P], P),
-        "pqm_keyid": ([P, P], None), "pqm_fingerprint": ([P, P], None),
-        "pqm_initiate": ([P, P, P, P], C.c_int), "pqm_respond": ([P, P, P, P, P], C.c_int),
-        "pqm_finish": ([P, P], C.c_int),
-        "pqm_seal": ([P, P, S, P, C.POINTER(S)], C.c_int), "pqm_open": ([P, P, S, P, C.POINTER(S)], C.c_int),
-        "pqm_reasm_feed": ([P, P, S, C.POINTER(C.c_uint8), C.POINTER(C.c_uint32), C.POINTER(P),
-                            C.POINTER(S)], C.c_int),
+        "pqm_fingerprint": ([P, P], None),
+        "pqm_link_init": ([P, P, lib.EMIT, P], None), "pqm_link_set_peer": ([P, P], None),
+        "pqm_link_secure": ([P], C.c_int), "pqm_link_calling": ([P], C.c_int),
+        "pqm_link_announce": ([P], C.c_int), "pqm_link_call": ([P], C.c_int),
+        "pqm_link_recall": ([P], C.c_int), "pqm_link_hangup": ([P], None),
+        "pqm_link_send": ([P, P, S], C.c_int),
+        "pqm_link_feed": ([P, P, S, C.POINTER(P), C.POINTER(S)], C.c_int),
     }
     for name, (args, res) in sig.items():
         f = getattr(lib, name)
         f.argtypes, f.restype = args, res
-    lib.EMIT = C.CFUNCTYPE(None, P, S, P)
-    lib.pqm_fragment.argtypes = [C.c_uint8, C.c_uint32, P, S, lib.EMIT, P]
-    lib.pqm_fragment.restype = C.c_int
     return lib
 
 
 class PqmNode:
-    """Transport-independent pq-mesh endpoint. `send_frame(bytes)` puts one frame on the air."""
+    """Transport-independent pq-mesh endpoint. `send_frame(bytes)` puts one frame on the air.
+    All protocol decisions live in src/pqm_link.c, shared with the ESP32 firmware."""
 
     def __init__(self, lib, seed, peer_pk, send_frame, say=print, save_peer=lambda pk: None):
         self.L, self.send_frame, self.say, self.save_peer = lib, send_frame, say, save_peer
+        self.stats = dict(tx_frames=0, rx_frames=0, msgs_out=0, msgs_in=0, bad_handshakes=0, bad_data=0)
+        self.lock = threading.RLock()
         self.me = C.create_string_buffer(lib.pqm_ffi_identity_size())
-        self.sess = C.create_string_buffer(lib.pqm_ffi_session_size())
-        self.reasm = C.create_string_buffer(lib.pqm_ffi_reasm_size())
+        self.link = C.create_string_buffer(lib.pqm_ffi_link_size())
         lib.pqm_ffi_identity_from_seed(self.me, seed)
         self.pk = C.string_at(lib.pqm_ffi_identity_pk(self.me), PK_BYTES)
-        self.peer_pk, self.heard_pk = peer_pk, None
-        self.secure = self.waiting_hs2 = False
-        self.hs1 = C.create_string_buffer(HS1_BYTES)
-        self.hs2 = C.create_string_buffer(HS2_BYTES)
-        self.hs1_id = self.hs2_id = self.last_hs1_from_peer = 0
+        self._emit = lib.EMIT(self._on_emit)  # keep a reference: C holds this pointer
+        lib.pqm_link_init(self.link, self.me, self._emit, None)
+        self.heard_pk = None
+        self.set_peer(peer_pk)
         self.hs1_sent = 0.0
         self.hs1_tries = 0
-        self.stats = dict(tx_frames=0, rx_frames=0, msgs_out=0, msgs_in=0, auth_fail=0)
-        self.lock = threading.RLock()
+        self.jitter = 0.0
+
+    def _on_emit(self, p, n, ctx):
+        self.stats["tx_frames"] += 1
+        self.send_frame(C.string_at(p, n))
 
     # ---- helpers ----
+    secure = property(lambda self: bool(self.L.pqm_link_secure(self.link)))
+    waiting_hs2 = property(lambda self: bool(self.L.pqm_link_calling(self.link)))
+
+    def set_peer(self, pk):
+        self.peer_pk = pk
+        self.L.pqm_link_set_peer(self.link, pk)
+
     def fp(self, pk):
         out = C.create_string_buffer(40)
         self.L.pqm_fingerprint(out, pk)
         return out.value.decode()
 
-    def keyid(self, pk):
-        out = C.create_string_buffer(KEYID_BYTES)
-        self.L.pqm_keyid(out, pk)
-        return out.raw
-
-    def _send(self, mtype, payload):
-        frames = []
-        cb = self.L.EMIT(lambda p, n, ctx: frames.append(C.string_at(p, n)))
-        mid = secrets.randbits(32)
-        self.L.pqm_fragment(mtype, mid, payload, len(payload), cb, None)
-        for f in frames:
-            self.send_frame(f)
-            self.stats["tx_frames"] += 1
-        return mid
-
-    def _resend(self, mtype, mid, payload):
-        frames = []
-        cb = self.L.EMIT(lambda p, n, ctx: frames.append(C.string_at(p, n)))
-        self.L.pqm_fragment(mtype, mid, payload, len(payload), cb, None)
-        for f in frames:
-            self.send_frame(f)
-            self.stats["tx_frames"] += 1
-
     # ---- commands ----
     def hello(self):
-        self.say(f"Announcing public key ({PK_BYTES} bytes)...")
-        self._send(T_ANNOUNCE, self.pk)
+        with self.lock:
+            self.say(f"Announcing public key ({PK_BYTES} bytes)...")
+            self.L.pqm_link_announce(self.link)
 
     def trust(self):
-        if not self.heard_pk:
-            return self.say("Haven't heard a /hello yet.")
-        self.peer_pk = self.heard_pk
-        self.save_peer(self.peer_pk)
-        self.say(f"Saved peer: {self.fp(self.peer_pk)}")
+        with self.lock:
+            if not self.heard_pk:
+                return self.say("Haven't heard a /hello yet.")
+            self.set_peer(self.heard_pk)
+            self.save_peer(self.peer_pk)
+            self.say(f"Saved peer: {self.fp(self.peer_pk)}")
+
+    def _arm(self):  # random spread, so two nodes that called at once don't collide again
+        self.hs1_sent, self.jitter = time.time(), random.random()
 
     def connect(self):
         with self.lock:
             if not self.peer_pk:
                 return self.say("No peer saved. Use /hello on both sides, then /trust.")
-            t0 = time.perf_counter()
-            if self.L.pqm_initiate(self.sess, self.me, self.peer_pk, self.hs1) != OK:
+            self.say(f"Calling peer: sending {HS1_BYTES} bytes...")
+            if self.L.pqm_link_call(self.link) < 0:
                 return self.say("handshake init failed")
-            self.say(f"HS1 built in {1000 * (time.perf_counter() - t0):.1f} ms. Sending {HS1_BYTES} bytes...")
-            self.secure, self.waiting_hs2 = False, True
-            self.hs1_tries, self.hs1_sent = 1, time.time()
-            self.hs1_id = self._send(T_HS1, self.hs1.raw)
+            self.hs1_tries = 1
+            self._arm()
 
     def send_text(self, text):
         with self.lock:
-            if not self.secure:
-                return self.say("No secure session. Use /connect first (nothing was sent).")
-            pt = text.encode()[: MAX_MSG - DATA_OVERHEAD]
-            out = C.create_string_buffer(len(pt) + DATA_OVERHEAD)
-            n = C.c_size_t()
-            if self.L.pqm_seal(self.sess, pt, len(pt), out, C.byref(n)) == OK:
-                self.stats["msgs_out"] += 1
-                self._send(T_DATA, out.raw[: n.value])
+            pt = text.encode()
+            if len(pt) > MAX_TEXT:
+                return self.say(f"Too long ({len(pt)} bytes, limit {MAX_TEXT}). Nothing was sent.")
+            if self.L.pqm_link_send(self.link, pt, len(pt)) < 0:
+                return self.say("No secure session yet. Use /connect first (your message was not sent).")
+            self.stats["msgs_out"] += 1
 
     def tick(self, timeout=30.0):
         """Call periodically: retries an unanswered handshake."""
         with self.lock:
-            if self.waiting_hs2 and time.time() - self.hs1_sent > timeout:
-                if self.hs1_tries < 3:
-                    self.hs1_tries += 1
-                    self.hs1_sent = time.time()
-                    self.say(f"No answer yet, resending handshake (try {self.hs1_tries}/3)...")
-                    self._resend(T_HS1, self.hs1_id, self.hs1.raw)
-                else:
-                    self.waiting_hs2 = False
-                    self.say("Handshake timed out. Is the peer powered and in range?")
+            if not self.waiting_hs2 or time.time() - self.hs1_sent <= timeout * (1 + self.jitter / 2):
+                return
+            if self.hs1_tries < 3:
+                self.hs1_tries += 1
+                self._arm()
+                self.say(f"No answer yet, resending handshake (try {self.hs1_tries}/3)...")
+                self.L.pqm_link_recall(self.link)
+            else:
+                self.L.pqm_link_hangup(self.link)
+                self.say("Handshake timed out. Is the peer powered and in range?")
 
     # ---- receive path ----
     def on_frame(self, frame, rssi=None, snr=None):
         with self.lock:
             self.stats["rx_frames"] += 1
-            t, mid, mp, ml = C.c_uint8(), C.c_uint32(), C.c_void_p(), C.c_size_t()
-            r = self.L.pqm_reasm_feed(self.reasm, frame, len(frame), C.byref(t), C.byref(mid), C.byref(mp),
-                                      C.byref(ml))
-            if r != 1:
-                return
-            msg = C.string_at(mp, ml.value)
-            {T_ANNOUNCE: self._on_announce, T_HS1: self._on_hs1, T_HS2: self._on_hs2, T_DATA: self._on_data}.get(
-                t.value, lambda *a: None)(msg, mid.value, rssi, snr)
-
-    def _on_announce(self, msg, mid, rssi, snr):
-        if len(msg) != PK_BYTES:
-            return
-        self.heard_pk = msg
-        self.say(f"Heard a node announcing. Safety number: {self.fp(msg)}\n"
-                 "Compare it with the other side's /id. If it matches, type /trust.")
-
-    def _on_hs1(self, msg, mid, rssi, snr):
-        if len(msg) != HS1_BYTES or not self.peer_pk:
-            return self.say("Incoming handshake, but no peer is trusted yet. Ignored.")
-        if msg[:KEYID_BYTES] != self.keyid(self.peer_pk):
-            return self.say("Handshake from an unknown key. Refused.")
-        if mid == self.last_hs1_from_peer and self.hs2_id:
-            return self._resend(T_HS2, self.hs2_id, self.hs2.raw)
-        t0 = time.perf_counter()
-        if self.L.pqm_respond(self.sess, self.me, self.peer_pk, msg, self.hs2) != OK:
-            return
-        self.say(f"Handshake request from peer. HS2 built in {1000 * (time.perf_counter() - t0):.1f} ms.")
-        self.last_hs1_from_peer = mid
-        self.secure, self.waiting_hs2 = True, False
-        self.hs2_id = self._send(T_HS2, self.hs2.raw)
-        self.say("Session keys ready. Waiting for the caller's first message to prove identity.")
-
-    def _on_hs2(self, msg, mid, rssi, snr):
-        if not self.waiting_hs2 or len(msg) != HS2_BYTES:
-            return
-        self.waiting_hs2 = False
-        if self.L.pqm_finish(self.sess, msg) != OK:
-            self.stats["auth_fail"] += 1
-            return self.say("!!! Handshake answer FAILED verification: wrong peer or man-in-the-middle. Aborted.")
-        self.secure = True
-        self.say(f"Post-quantum session up {time.time() - self.hs1_sent:.1f} s after calling. "
-                 "Peer proved its identity; messages are now end-to-end encrypted.")
-
-    def _on_data(self, msg, mid, rssi, snr):
-        if not self.secure or len(msg) < DATA_OVERHEAD:
-            return
-        out = C.create_string_buffer(len(msg))
-        n = C.c_size_t()
-        r = self.L.pqm_open(self.sess, msg, len(msg), out, C.byref(n))
-        if r == ERR_REPLAY:
-            return
-        if r != OK:
-            self.stats["auth_fail"] += 1
-            return self.say("! rejected a message that failed authentication")
-        self.stats["msgs_in"] += 1
-        sig = f"   (rssi {rssi} dBm, snr {snr} dB)" if rssi is not None else ""
-        self.say(f"peer: {out.raw[: n.value].decode(errors='replace')}{sig}")
+            p, n = C.c_void_p(), C.c_size_t()
+            ev = self.L.pqm_link_feed(self.link, frame, len(frame), C.byref(p), C.byref(n))
+            data = C.string_at(p, n.value) if p.value and n.value else b""
+            if ev == EV_ANNOUNCE:
+                self.heard_pk = data
+                self.say(f"Heard a node announcing. Safety number: {self.fp(data)}\n"
+                         "Compare it with the other side's /id. If it matches, type /trust.")
+            elif ev == EV_CALL_ANSWERED:
+                self.say("Incoming handshake answered. Waiting for the caller to prove its identity.")
+            elif ev == EV_UP_CALLER:
+                self.say(f"Post-quantum session up {time.time() - self.hs1_sent:.1f} s after calling. "
+                         "Peer proved its identity; messages are now end-to-end encrypted.")
+            elif ev == EV_UP_CALLEE:
+                self.say("Caller proved its identity. Post-quantum session up.")
+            elif ev == EV_UNKNOWN_CALLER:
+                self.say("Handshake from an unknown key. Refused.")
+            elif ev == EV_BAD_HANDSHAKE:
+                self.stats["bad_handshakes"] += 1
+                self.say("! ignored a forged or corrupted handshake")
+            elif ev == EV_BAD_DATA:
+                self.stats["bad_data"] += 1  # quiet: normal on a shared channel
+            if ev in (EV_MESSAGE, EV_UP_CALLEE) and data:
+                self.stats["msgs_in"] += 1
+                sig = f"   (rssi {rssi} dBm, snr {snr} dB)" if rssi is not None else ""
+                self.say(f"peer: {data.decode(errors='replace')}{sig}")
 
     def command(self, line):
         line = line.strip()
@@ -252,7 +211,8 @@ class PqmNode:
         elif line == "/connect":
             self.connect()
         elif line == "/forget":
-            self.peer_pk, self.secure = None, False
+            with self.lock:
+                self.set_peer(None)
             self.save_peer(None)
             self.say("Peer forgotten.")
         elif line == "/stats":

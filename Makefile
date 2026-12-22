@@ -4,9 +4,9 @@ CFLAGS  ?= -O2
 PQM_FLAGS = -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Isrc -Ithird_party/mlkem-native/examples/monolithic_build/mlkem_native -Ithird_party/Monocypher/src -Ithird_party/tiny_sha3
 BUILD   ?= build/native
 RUN     ?=
-LIBSRC  = src/xwing.c src/pqm.c src/pqm_random_posix.c third_party/mlkem-native/mlkem/mlkem_native.c \
+LIBSRC  = src/xwing.c src/pqm.c src/pqm_link.c src/pqm_random_posix.c third_party/mlkem-native/mlkem/mlkem_native.c \
           third_party/Monocypher/src/monocypher.c third_party/tiny_sha3/sha3.c
-TESTS   = test_xwing test_pqm
+TESTS   = test_xwing test_pqm test_link
 
 all: third_party/.ok $(addprefix $(BUILD)/,$(TESTS)) $(BUILD)/pqm_bench
 
@@ -34,7 +34,7 @@ clean:
 distclean: clean
 	rm -rf third_party tests/xwing_vectors.h
 # Shared library for scripting (the Meshtastic bridge uses it through ctypes).
-CORESRC = src/xwing.c src/pqm.c src/pqm_ffi.c third_party/mlkem-native/mlkem/mlkem_native.c \
+CORESRC = src/xwing.c src/pqm.c src/pqm_link.c src/pqm_ffi.c third_party/mlkem-native/mlkem/mlkem_native.c \
           third_party/Monocypher/src/monocypher.c third_party/tiny_sha3/sha3.c
 lib: third_party/.ok
 	@mkdir -p build/lib

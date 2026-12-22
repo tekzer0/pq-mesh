@@ -51,6 +51,6 @@ pump()
 got_b = [l for l in log["b"] if l.startswith("peer: message")]
 got_a = [l for l in log["a"] if l.startswith("peer: reply")]
 check(len(got_b) == 5 and len(got_a) == 5, "5 messages each way delivered despite reorder + duplicates")
-check(A.stats["auth_fail"] == 0 and Bn.stats["auth_fail"] == 0, "no authentication failures")
+check(not any(n.stats[k] for n in (A, Bn) for k in ("bad_handshakes", "bad_data")), "nothing wrongly rejected")
 print("ALL BRIDGE TESTS PASSED" if not fails else "BRIDGE TESTS FAILED")
 sys.exit(1 if fails else 0)

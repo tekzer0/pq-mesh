@@ -24,7 +24,7 @@
 
 #include "bootloader_random.h"
 #include "esp_random.h"
-#include "pqm.h"
+#include "pqm_link.h"
 
 SET_LOOP_TASK_STACK_SIZE(48 * 1024); /* ML-KEM-768 needs a few KB of stack per call */
 
@@ -61,19 +61,14 @@ static bool have_peer = false;
 static uint8_t heard_pk[XWING_PK_BYTES];
 static bool have_heard = false;
 
-static pqm_session sess;
-static bool secure = false;
-static bool waiting_hs2 = false;
-static uint8_t hs1[PQM_HS1_BYTES], hs2[PQM_HS2_BYTES];
-static uint32_t hs1_id = 0, hs2_id = 0, last_hs1_from_peer = 0;
-static uint32_t hs1_sent_ms = 0;
-static int hs1_tries = 0;
+static pqm_link lnk; /* all protocol decisions live in src/pqm_link.c, shared with the bridge */
+static uint32_t call_ms = 0, call_wait_ms = 0;
+static int call_tries = 0;
 
-static pqm_reasm reasm;
 static volatile bool rx_flag = false;
 
 static struct {
-  uint32_t tx_pkts, rx_pkts, rx_bad, msgs_in, msgs_out, auth_fail;
+  uint32_t tx_pkts, rx_pkts, rx_bad, msgs_in, msgs_out, bad_hs, bad_data;
 } st;
 
 static char line[512];
@@ -116,7 +111,7 @@ static void print_fp(const char *label, const uint8_t *pk) {
   Serial.printf("%s %s\n", label, fp);
 }
 
-static void prompt(void) { Serial.print(secure ? "[secure] > " : "> "); }
+static void prompt(void) { Serial.print(pqm_link_secure(&lnk) ? "[secure] > " : "> "); }
 
 /* ---------------- radio TX ---------------- */
 static void tx_frame(const uint8_t *frame, size_t len, void *ctx) {
@@ -127,104 +122,46 @@ static void tx_frame(const uint8_t *frame, size_t len, void *ctx) {
   delay(8); /* let the other side's radio turn around */
 }
 
-static void send_msg(uint8_t type, uint32_t id, const uint8_t *msg, size_t len) {
+static void idle_led(void) { pqm_link_secure(&lnk) ? led(0, 40, 0) : led(0, 0, 40); }
+
+/* Wrap anything that may transmit: the radio must go back to listening afterwards. */
+static uint32_t tx_mark;
+static void tx_begin(void) {
+  tx_mark = st.tx_pkts;
   led(40, 0, 40);
-  pqm_fragment(type, id, msg, len, tx_frame, NULL);
-  rx_flag = false;
-  radio.startReceive();
-  led(secure ? 0 : 0, secure ? 40 : 0, secure ? 0 : 40);
+}
+static void tx_end(void) {
+  if (st.tx_pkts != tx_mark) {
+    rx_flag = false;
+    radio.startReceive();
+  }
+  idle_led();
 }
 
 /* ---------------- protocol actions ---------------- */
+static void arm_retry(void) { /* random spread, so two nodes that called at once don't collide again */
+  call_ms = millis();
+  call_wait_ms = 10000 + esp_random() % 5000;
+}
+
 static void cmd_connect(void) {
   if (!have_peer) {
     Serial.println("No peer saved. Use /hello on both nodes, then /trust.");
     return;
   }
-  uint32_t t0 = micros();
-  if (pqm_initiate(&sess, &me, peer_pk, hs1) != PQM_OK) {
+  Serial.printf("Calling peer: sending %d bytes...\n", PQM_HS1_BYTES);
+  tx_begin();
+  int rc = pqm_link_call(&lnk);
+  tx_end();
+  if (rc < 0) {
     Serial.println("handshake init failed");
     return;
   }
-  Serial.printf("HS1 built on RISC-V in %lu ms (X-Wing keygen + encaps). Sending %d bytes...\n",
-                (unsigned long)((micros() - t0) / 1000), PQM_HS1_BYTES);
-  secure = false;
-  waiting_hs2 = true;
-  hs1_id = esp_random();
-  hs1_tries = 1;
-  hs1_sent_ms = millis();
-  led(40, 30, 0);
-  send_msg(PQM_T_HS1, hs1_id, hs1, sizeof hs1);
+  call_tries = 1;
+  arm_retry();
 }
 
-static void on_hs1(const uint8_t *m, size_t len, uint32_t id) {
-  if (len != PQM_HS1_BYTES) return;
-  if (!have_peer) {
-    Serial.println("\nIncoming handshake, but no peer is trusted yet. Ignored.");
-    return;
-  }
-  uint8_t kid[PQM_KEYID_BYTES];
-  pqm_keyid(kid, peer_pk);
-  if (memcmp(kid, pqm_hs1_keyid(m), PQM_KEYID_BYTES) != 0) {
-    Serial.println("\nHandshake from an unknown key. Refused.");
-    return;
-  }
-  if (id == last_hs1_from_peer && hs2_id) { /* they missed our answer: resend it */
-    send_msg(PQM_T_HS2, hs2_id, hs2, sizeof hs2);
-    return;
-  }
-  uint32_t t0 = micros();
-  if (pqm_respond(&sess, &me, peer_pk, m, hs2) != PQM_OK) return;
-  Serial.printf("\nHandshake request from peer. HS2 built on RISC-V in %lu ms (decaps + 2x encaps).\n",
-                (unsigned long)((micros() - t0) / 1000));
-  last_hs1_from_peer = id;
-  hs2_id = esp_random();
-  secure = true; /* caller is proven by its first valid message */
-  waiting_hs2 = false;
-  send_msg(PQM_T_HS2, hs2_id, hs2, sizeof hs2);
-  Serial.println("Session keys ready. Waiting for the caller's first message to prove identity.");
-  led(0, 40, 0);
-  beep(60);
-}
-
-static void on_hs2(const uint8_t *m, size_t len) {
-  if (!waiting_hs2 || len != PQM_HS2_BYTES) return;
-  uint32_t t0 = micros();
-  int r = pqm_finish(&sess, m);
-  waiting_hs2 = false;
-  if (r != PQM_OK) {
-    st.auth_fail++;
-    Serial.println("\n!!! Handshake answer FAILED verification: wrong peer or man-in-the-middle. Aborted.");
-    led(60, 0, 0);
-    return;
-  }
-  secure = true;
-  Serial.printf("\nPost-quantum session up %lu ms after calling (finish step: %lu ms of RISC-V compute).\n",
-                (unsigned long)(millis() - hs1_sent_ms), (unsigned long)((micros() - t0) / 1000));
-  Serial.println("Peer proved its identity. Everything you type is now end-to-end encrypted.");
-  led(0, 40, 0);
-  beep(60);
-}
-
-static void on_data(const uint8_t *m, size_t len) {
-  static uint8_t pt[PQM_MAX_MSG];
-  size_t pl;
-  if (!secure) return;
-  int r = pqm_open(&sess, m, len, pt, &pl);
-  if (r == PQM_ERR_REPLAY) return; /* mesh duplicate, silently drop */
-  if (r != PQM_OK) {
-    st.auth_fail++;
-    Serial.println("\n! rejected a message that failed authentication");
-    return;
-  }
-  st.msgs_in++;
-  Serial.printf("\npeer: %.*s   (rssi %.0f dBm, snr %.1f dB)\n", (int)pl, (const char *)pt,
-                radio.getRSSI(), radio.getSNR());
-  beep(30);
-}
-
-static void on_announce(const uint8_t *m, size_t len) {
-  if (len != XWING_PK_BYTES) return;
+static void on_announce(const uint8_t *m) {
   memcpy(heard_pk, m, XWING_PK_BYTES);
   have_heard = true;
   Serial.println();
@@ -233,16 +170,14 @@ static void on_announce(const uint8_t *m, size_t len) {
 }
 
 static void send_text(const char *txt, size_t n) {
-  static uint8_t ct[PQM_MAX_MSG];
-  size_t cl;
-  if (!secure) {
-    Serial.println("No secure session. Use /connect first (nothing was sent).");
+  tx_begin();
+  int rc = pqm_link_send(&lnk, (const uint8_t *)txt, n);
+  tx_end();
+  if (rc < 0) {
+    Serial.println("No secure session yet. Use /connect first (your message was not sent).");
     return;
   }
-  if (n + PQM_DATA_OVERHEAD > PQM_MAX_MSG) n = PQM_MAX_MSG - PQM_DATA_OVERHEAD;
-  if (pqm_seal(&sess, (const uint8_t *)txt, n, ct, &cl) != PQM_OK) return;
   st.msgs_out++;
-  send_msg(PQM_T_DATA, esp_random(), ct, cl);
 }
 
 /* ---------------- console ---------------- */
@@ -254,7 +189,9 @@ static void handle_line(char *s) {
     if (have_peer) print_fp("Trusted peer:", peer_pk);
   } else if (!strcmp(s, "/hello")) {
     Serial.printf("Announcing public key (%d bytes)...\n", XWING_PK_BYTES);
-    send_msg(PQM_T_ANNOUNCE, esp_random(), me.pk, XWING_PK_BYTES);
+    tx_begin();
+    pqm_link_announce(&lnk);
+    tx_end();
   } else if (!strcmp(s, "/trust")) {
     if (!have_heard) {
       Serial.println("Haven't heard a /hello yet.");
@@ -262,19 +199,22 @@ static void handle_line(char *s) {
     }
     memcpy(peer_pk, heard_pk, XWING_PK_BYTES);
     have_peer = true;
+    pqm_link_set_peer(&lnk, peer_pk);
     prefs.putBytes("peer", peer_pk, XWING_PK_BYTES);
     print_fp("Saved peer:", peer_pk);
   } else if (!strcmp(s, "/forget")) {
     prefs.remove("peer");
-    have_peer = secure = false;
+    have_peer = false;
+    pqm_link_set_peer(&lnk, NULL);
+    idle_led();
     Serial.println("Peer forgotten.");
   } else if (!strcmp(s, "/connect")) {
     cmd_connect();
   } else if (!strcmp(s, "/stats")) {
-    Serial.printf("radio tx %lu rx %lu bad %lu | msgs out %lu in %lu | auth failures %lu | secure %s\n",
+    Serial.printf("radio tx %lu rx %lu bad %lu | msgs out %lu in %lu | rejected handshakes %lu data %lu | secure %s\n",
                   (unsigned long)st.tx_pkts, (unsigned long)st.rx_pkts, (unsigned long)st.rx_bad,
-                  (unsigned long)st.msgs_out, (unsigned long)st.msgs_in, (unsigned long)st.auth_fail,
-                  secure ? "yes" : "no");
+                  (unsigned long)st.msgs_out, (unsigned long)st.msgs_in, (unsigned long)st.bad_hs,
+                  (unsigned long)st.bad_data, pqm_link_secure(&lnk) ? "yes" : "no");
   } else if (s[0] == '/') {
     Serial.println("Unknown command. /help");
   } else if (s[0]) {
@@ -308,22 +248,49 @@ static void poll_radio(void) {
   static uint8_t buf[256];
   size_t len = radio.getPacketLength();
   int s = (len && len <= sizeof buf) ? radio.readData(buf, len) : RADIOLIB_ERR_PACKET_TOO_LONG;
+  float rssi = radio.getRSSI(), snr = radio.getSNR(); /* before the radio is reused */
   radio.startReceive();
   if (s != RADIOLIB_ERR_NONE) {
     st.rx_bad++;
     return;
   }
   st.rx_pkts++;
-  uint8_t type;
-  uint32_t id;
   const uint8_t *m;
-  size_t ml;
-  if (pqm_reasm_feed(&reasm, buf, len, &type, &id, &m, &ml) != 1) return;
-  switch (type) {
-    case PQM_T_ANNOUNCE: on_announce(m, ml); break;
-    case PQM_T_HS1: on_hs1(m, ml, id); break;
-    case PQM_T_HS2: on_hs2(m, ml); break;
-    case PQM_T_DATA: on_data(m, ml); break;
+  size_t n;
+  uint32_t t0 = micros();
+  tx_begin();
+  pqm_event ev = pqm_link_feed(&lnk, buf, len, &m, &n);
+  tx_end();
+  unsigned long ms = (micros() - t0) / 1000;
+  switch (ev) {
+    case PQM_EV_NONE: return;
+    case PQM_EV_BAD_DATA: st.bad_data++; return; /* quiet: normal on a shared channel */
+    case PQM_EV_ANNOUNCE: on_announce(m); break;
+    case PQM_EV_CALL_ANSWERED:
+      Serial.printf("\nIncoming handshake answered in %lu ms (RISC-V crypto + airtime).\n", ms);
+      Serial.println("Waiting for the caller to prove its identity.");
+      break;
+    case PQM_EV_CALL_REPEATED: Serial.println("\nCaller missed our answer; sent it again."); break;
+    case PQM_EV_UP_CALLER:
+      Serial.printf("\nPost-quantum session up %lu ms after calling.\n", (unsigned long)(millis() - call_ms));
+      Serial.println("Peer proved its identity. Everything you type is now end-to-end encrypted.");
+      beep(60);
+      break;
+    case PQM_EV_UP_CALLEE:
+      Serial.println("\nCaller proved its identity. Post-quantum session up.");
+      beep(60);
+      break;
+    case PQM_EV_UNKNOWN_CALLER: Serial.println("\nHandshake from an unknown key. Refused."); break;
+    case PQM_EV_BAD_HANDSHAKE:
+      st.bad_hs++;
+      Serial.println("\n! ignored a forged or corrupted handshake");
+      break;
+    case PQM_EV_MESSAGE: break;
+  }
+  if ((ev == PQM_EV_MESSAGE || ev == PQM_EV_UP_CALLEE) && n) {
+    st.msgs_in++;
+    Serial.printf("\npeer: %.*s   (rssi %.0f dBm, snr %.1f dB)\n", (int)n, (const char *)m, rssi, snr);
+    beep(30);
   }
   prompt();
 }
@@ -349,6 +316,8 @@ void setup() {
   memset(seed, 0, sizeof seed);
   Serial.printf("X-Wing keypair ready in %lu ms.\n", (unsigned long)((micros() - t0) / 1000));
   have_peer = prefs.getBytes("peer", peer_pk, XWING_PK_BYTES) == XWING_PK_BYTES;
+  pqm_link_init(&lnk, &me, tx_frame, NULL);
+  if (have_peer) pqm_link_set_peer(&lnk, peer_pk);
   print_fp("This node:", me.pk);
   if (have_peer) print_fp("Trusted peer:", peer_pk);
 
@@ -371,14 +340,16 @@ void setup() {
 void loop() {
   poll_radio();
   poll_console();
-  if (waiting_hs2 && millis() - hs1_sent_ms > 10000) {
-    if (hs1_tries < 3) {
-      hs1_tries++;
-      hs1_sent_ms = millis();
-      Serial.printf("\nNo answer yet, resending handshake (try %d/3)...\n", hs1_tries);
-      send_msg(PQM_T_HS1, hs1_id, hs1, sizeof hs1);
+  if (pqm_link_calling(&lnk) && millis() - call_ms > call_wait_ms) {
+    if (call_tries < 3) {
+      call_tries++;
+      Serial.printf("\nNo answer yet, resending handshake (try %d/3)...\n", call_tries);
+      tx_begin();
+      pqm_link_recall(&lnk);
+      tx_end();
+      arm_retry();
     } else {
-      waiting_hs2 = false;
+      pqm_link_hangup(&lnk);
       Serial.println("\nHandshake timed out. Is the peer powered and in range?");
       led(40, 0, 0);
     }

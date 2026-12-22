@@ -16,6 +16,7 @@
  *
  *   th   = SHA3-256("pqm-v1-th" || pk_A || pk_B || SHA3-256(HS1) || ct2 || ct3)
  *   keys = SHAKE256("pqm-v1-keys" || ss1 || ss2 || ss3 || th) -> k_a2b || k_b2a
+ *   (the same SHAKE256 stream continues with f_a2b || f_b2a, the frame-tag keys)
  *   confirm = Poly1305 tag of XChaCha20-Poly1305(k_b2a, nonce=MAX, ad=th, "")
  *
  * ss1 proves B, ss3 proves A, ss2 (ephemeral) gives forward secrecy.
@@ -35,7 +36,7 @@
 extern "C" {
 #endif
 
-#define PQM_VERSION 1
+#define PQM_VERSION 2 /* v2: keyed tag on every data frame */
 #define PQM_KEYID_BYTES 8
 #define PQM_HS1_BYTES (PQM_KEYID_BYTES + XWING_PK_BYTES + XWING_CT_BYTES) /* 2344 */
 #define PQM_HS2_BYTES (2 * XWING_CT_BYTES + 16)                           /* 2256 */
@@ -45,6 +46,9 @@ extern "C" {
 #define PQM_MTU 200          /* bytes per radio packet we allow ourselves (Meshtastic max ~233) */
 #define PQM_FRAME_HDR 8      /* 'Q' | type | msg_id[4] | idx | count */
 #define PQM_CHUNK (PQM_MTU - PQM_FRAME_HDR)
+#define PQM_FTAG 4           /* data frames carry a keyed tag after the header */
+#define PQM_DCHUNK (PQM_CHUNK - PQM_FTAG)
+#define PQM_MAX_DATA (PQM_MAX_FRAGS * PQM_DCHUNK - PQM_DATA_OVERHEAD) /* longest plaintext */
 #define PQM_MAX_FRAGS 32
 #define PQM_MAX_MSG (PQM_MAX_FRAGS * PQM_CHUNK)
 #define PQM_REASM_SLOTS 4
@@ -75,6 +79,7 @@ typedef struct {
   uint8_t h1[32]; /* SHA3-256(HS1), kept by initiator until HS2 */
   uint8_t ss1[32];
   uint8_t k_send[32], k_recv[32];
+  uint8_t f_send[32], f_recv[32]; /* keys for the per-frame tags */
   uint8_t sid[4];
   uint64_t send_ctr;
   uint64_t recv_top;    /* highest counter seen + 1 (0 = none yet) */
@@ -122,6 +127,13 @@ typedef struct {
    are needed, <0 on a malformed frame. *msg stays valid until the next call. */
 int pqm_reasm_feed(pqm_reasm *r, const uint8_t *frame, size_t len, uint8_t *type,
                    uint32_t *msg_id, const uint8_t **msg, size_t *msg_len);
+/* Data frames: 'Q' | type | msg_id[4] | idx | count | tag[4] | chunk.
+   msg_id is the low half of the message counter; the tag is keyed BLAKE2b over the
+   header and the chunk. Forged or already-received frames never reach the buffer. */
+int pqm_fragment_data(const pqm_session *s, const uint8_t *sealed, size_t len,
+                      pqm_emit_fn emit, void *ctx);
+int pqm_reasm_feed_data(pqm_reasm *r, const pqm_session *s, const uint8_t *frame, size_t len,
+                        const uint8_t **msg, size_t *msg_len);
 /* Which fragments are still missing (bit set = missing), for selective re-requests. */
 uint32_t pqm_reasm_missing(const pqm_reasm *r, uint32_t msg_id);
 

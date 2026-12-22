@@ -12,7 +12,7 @@ env.Append(CPPPATH=[
     os.path.join(tp, "Monocypher/src"),
     os.path.join(tp, "tiny_sha3"),
 ])
-env.BuildSources("$BUILD_DIR/pqmcore", os.path.join(root, "src"), "-<*> +<xwing.c> +<pqm.c>")
+env.BuildSources("$BUILD_DIR/pqmcore", os.path.join(root, "src"), "-<*> +<xwing.c> +<pqm.c> +<pqm_link.c>")
 env.BuildSources("$BUILD_DIR/mlkem", os.path.join(tp, "mlkem-native/mlkem"), "-<*> +<mlkem_native.c>")
 env.BuildSources("$BUILD_DIR/monocypher", os.path.join(tp, "Monocypher/src"), "-<*> +<monocypher.c>")
 env.BuildSources("$BUILD_DIR/sha3", os.path.join(tp, "tiny_sha3"), "-<*> +<sha3.c>")

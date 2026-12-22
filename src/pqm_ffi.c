@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT
  * Tiny helpers so scripting languages (Python ctypes, etc.) can use pq-mesh
  * without knowing C struct layouts: they allocate opaque buffers of these sizes. */
-#include "pqm.h"
+#include "pqm_link.h"
 
 #if defined(_WIN32)
 #define PQM_EXPORT __declspec(dllexport)
@@ -12,6 +12,7 @@
 PQM_EXPORT size_t pqm_ffi_identity_size(void) { return sizeof(pqm_identity); }
 PQM_EXPORT size_t pqm_ffi_session_size(void) { return sizeof(pqm_session); }
 PQM_EXPORT size_t pqm_ffi_reasm_size(void) { return sizeof(pqm_reasm); }
+PQM_EXPORT size_t pqm_ffi_link_size(void) { return sizeof(pqm_link); }
 PQM_EXPORT int pqm_ffi_version(void) { return PQM_VERSION; }
 
 /* Deterministic identity from a 32-byte seed the caller stores. */

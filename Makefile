@@ -45,4 +45,11 @@ dll: third_party/.ok
 	@mkdir -p build/lib
 	x86_64-w64-mingw32-gcc $(PQM_FLAGS) -O2 -shared -static-libgcc -Wl,--export-all-symbols -o build/lib/pqm.dll $(CORESRC) src/pqm_random_win.c -lbcrypt
 
-.PHONY: all test riscv64 clean distclean lib dll
+# Coverage-guided fuzzing of the frame parsers (needs clang). FUZZ_TIME is in seconds.
+FUZZ_TIME ?= 60
+fuzz: third_party/.ok
+	@mkdir -p build/fuzz
+	clang $(PQM_FLAGS) -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined -o build/fuzz/fuzz_frames tests/fuzz_frames.c $(LIBSRC)
+	build/fuzz/fuzz_frames -max_len=8000 -max_total_time=$(FUZZ_TIME)
+
+.PHONY: fuzz all test riscv64 clean distclean lib dll

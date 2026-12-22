@@ -138,6 +138,34 @@ static void tx_end(void) {
   idle_led();
 }
 
+/* ---------------- replay counters (survive power loss) ---------------- */
+/* NVS key names are limited to 15 characters: 'h' + the first 7 bytes of the key id. */
+static void high_key(char out[16]) {
+  uint8_t kid[PQM_KEYID_BYTES];
+  pqm_keyid(kid, peer_pk);
+  out[0] = 'h';
+  for (int i = 0; i < 7; i++) snprintf(out + 1 + 2 * i, 3, "%02x", kid[i]);
+}
+
+/* Runs only for our own calls and for calls with a valid MAC, so strangers can't wear out
+   the flash. Reads back, because a counter that didn't stick must stop the call. */
+static int save_counters(uint64_t tx, uint64_t high, void *ctx) {
+  (void)ctx;
+  char k[16];
+  high_key(k);
+  if (prefs.getULong64("txctr", 0) != tx) prefs.putULong64("txctr", tx);
+  if (prefs.getULong64(k, 0) != high) prefs.putULong64(k, high);
+  if (prefs.getULong64("txctr", 0) == tx && prefs.getULong64(k, 0) == high) return 0;
+  Serial.println("\n! can't save the replay counter; not sending");
+  return -1;
+}
+
+static void load_peer(void) {
+  char k[16];
+  high_key(k);
+  have_peer = pqm_link_set_peer(&lnk, peer_pk, prefs.getULong64(k, 0)) == PQM_OK;
+}
+
 /* ---------------- protocol actions ---------------- */
 static void arm_retry(void) { /* random spread, so two nodes that called at once don't collide again */
   call_ms = millis();
@@ -151,7 +179,7 @@ static void cmd_connect(void) {
   }
   Serial.printf("Calling peer: sending %d bytes...\n", PQM_HS1_BYTES);
   tx_begin();
-  int rc = pqm_link_call(&lnk);
+  int rc = pqm_link_call(&lnk, 0);
   tx_end();
   if (rc < 0) {
     Serial.println("handshake init failed");
@@ -198,14 +226,18 @@ static void handle_line(char *s) {
       return;
     }
     memcpy(peer_pk, heard_pk, XWING_PK_BYTES);
-    have_peer = true;
-    pqm_link_set_peer(&lnk, peer_pk);
+    load_peer();
+    idle_led();
+    if (!have_peer) {
+      Serial.println("! that public key is not valid");
+      return;
+    }
     prefs.putBytes("peer", peer_pk, XWING_PK_BYTES);
     print_fp("Saved peer:", peer_pk);
   } else if (!strcmp(s, "/forget")) {
     prefs.remove("peer");
     have_peer = false;
-    pqm_link_set_peer(&lnk, NULL);
+    pqm_link_set_peer(&lnk, NULL, 0);
     idle_led();
     Serial.println("Peer forgotten.");
   } else if (!strcmp(s, "/connect")) {
@@ -316,8 +348,8 @@ void setup() {
   memset(seed, 0, sizeof seed);
   Serial.printf("X-Wing keypair ready in %lu ms.\n", (unsigned long)((micros() - t0) / 1000));
   have_peer = prefs.getBytes("peer", peer_pk, XWING_PK_BYTES) == XWING_PK_BYTES;
-  pqm_link_init(&lnk, &me, tx_frame, NULL);
-  if (have_peer) pqm_link_set_peer(&lnk, peer_pk);
+  pqm_link_init(&lnk, &me, tx_frame, save_counters, prefs.getULong64("txctr", 0), NULL);
+  if (have_peer) load_peer();
   print_fp("This node:", me.pk);
   if (have_peer) print_fp("Trusted peer:", peer_pk);
 

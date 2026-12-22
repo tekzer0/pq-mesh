@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Bridge logic test: two PqmNode endpoints over a simulated mesh (reorder + duplicates +
 one lost handshake that must be recovered by retry). Uses the real libpqm via ctypes."""
-import random, secrets, sys, time
+import json, random, secrets, sys, time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bridge"))
 import pqm_bridge as B
@@ -22,8 +22,8 @@ def make(name, other):
     return send
 
 nodes = {}
-nodes["a"] = B.PqmNode(lib, secrets.token_bytes(32), None, make("a", "b"), log["a"].append)
-nodes["b"] = B.PqmNode(lib, secrets.token_bytes(32), None, make("b", "a"), log["b"].append)
+nodes["a"] = B.PqmNode(lib, {"seed": secrets.token_hex(32)}, make("a", "b"), log["a"].append)
+nodes["b"] = B.PqmNode(lib, {"seed": secrets.token_hex(32)}, make("b", "a"), log["b"].append)
 
 def pump():
     while air:
@@ -52,5 +52,13 @@ got_b = [l for l in log["b"] if l.startswith("peer: message")]
 got_a = [l for l in log["a"] if l.startswith("peer: reply")]
 check(len(got_b) == 5 and len(got_a) == 5, "5 messages each way delivered despite reorder + duplicates")
 check(not any(n.stats[k] for n in (A, Bn) for k in ("bad_handshakes", "bad_data")), "nothing wrongly rejected")
+A.command("/forget"); check(not A.secure and A.state["peer"] is None, "/forget ends the session")
+st = json.loads(json.dumps(Bn.state))  # what would be on disk
+nodes["b"] = Bn = B.PqmNode(lib, st, make("b", "a"), log["b"].append)
+A.command("/trust"); A.command("/connect"); pump()
+check(A.secure and Bn.secure, "restart from saved state, then reconnect")
+def broken(): raise OSError("disk full")
+A.save = broken; n = A.stats["tx_frames"]; A.command("/connect")
+check(A.stats["tx_frames"] == n, "refuses to call if the counter can't be saved")
 print("ALL BRIDGE TESTS PASSED" if not fails else "BRIDGE TESTS FAILED")
 sys.exit(1 if fails else 0)

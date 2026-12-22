@@ -9,9 +9,10 @@
 
 enum { ST_IDLE = 0, ST_WAIT_HS2 = 1, ST_ESTABLISHED = 2 };
 
-static const char TH_LABEL[] = "pqm-v1-th";
-static const char KEY_LABEL[] = "pqm-v1-keys";
-static const char DATA_AD[] = "pqm-v1-data";
+static const char TH_LABEL[] = "pqm-v2-th";
+static const char KEY_LABEL[] = "pqm-v2-keys";
+static const char GATE_LABEL[] = "pqm-v2-gate";
+static const char DATA_AD[] = "pqm-v2-data";
 
 /* ------------------------------------------------------------------ identity */
 
@@ -94,19 +95,64 @@ static void nonce_from_ctr(uint8_t n[24], uint64_t ctr) {
 
 #define CONFIRM_CTR UINT64_MAX /* never used for data */
 
+static uint64_t rd64(const uint8_t *p) {
+  uint64_t v = 0;
+  for (int i = 0; i < 8; i++) v |= (uint64_t)p[i] << (8 * i);
+  return v;
+}
+
+/* ------------------------------------------------------------------ gate */
+
+static void gate_keys(uint8_t k1[32], uint8_t k2[32], const uint8_t dh[32], const uint8_t *caller,
+                      const uint8_t *callee) {
+  sha3_ctx_t c;
+  shake256_init(&c);
+  shake_update(&c, GATE_LABEL, sizeof GATE_LABEL - 1);
+  shake_update(&c, dh, 32);
+  shake_update(&c, caller, XWING_PK_BYTES);
+  shake_update(&c, callee, XWING_PK_BYTES);
+  shake_xof(&c);
+  shake_out(&c, k1, 32);
+  shake_out(&c, k2, 32);
+  crypto_wipe(&c, sizeof c);
+}
+
+int pqm_gate_init(pqm_gate *g, const pqm_identity *me, const uint8_t peer_pk[XWING_PK_BYTES]) {
+  uint8_t dh[32];
+  if (xwing_static_dh(dh, me->sk, peer_pk)) {
+    crypto_wipe(dh, 32);
+    return PQM_ERR_ARG;
+  }
+  gate_keys(g->hs1_out, g->hs2_in, dh, me->pk, peer_pk);
+  gate_keys(g->hs1_in, g->hs2_out, dh, peer_pk, me->pk);
+  crypto_wipe(dh, 32);
+  return PQM_OK;
+}
+
+static void hs_mac(uint8_t mac[PQM_MAC_BYTES], const uint8_t key[32], const uint8_t *h1,
+                   const uint8_t *msg, size_t len) {
+  crypto_blake2b_ctx c;
+  crypto_blake2b_keyed_init(&c, PQM_MAC_BYTES, key, 32);
+  if (h1) crypto_blake2b_update(&c, h1, 32);
+  crypto_blake2b_update(&c, msg, len);
+  crypto_blake2b_final(&c, mac);
+}
+
 /* ------------------------------------------------------------------ handshake */
 
 int pqm_initiate(pqm_session *s, const pqm_identity *me, const uint8_t peer_pk[XWING_PK_BYTES],
-                 uint8_t hs1[PQM_HS1_BYTES]) {
+                 const pqm_gate *g, uint64_t ctr, uint8_t hs1[PQM_HS1_BYTES]) {
   memset(s, 0, sizeof *s);
   s->role = 0;
   s->me = me;
   memcpy(s->peer_pk, peer_pk, XWING_PK_BYTES);
 
-  uint8_t *keyid = hs1, *pk_e = hs1 + PQM_KEYID_BYTES, *ct1 = pk_e + XWING_PK_BYTES;
-  pqm_keyid(keyid, me->pk);
+  uint8_t *pk_e = hs1 + PQM_KEYID_BYTES + 8, *ct1 = pk_e + XWING_PK_BYTES;
+  pqm_keyid(hs1, me->pk);
+  for (int i = 0; i < 8; i++) hs1[PQM_KEYID_BYTES + i] = (uint8_t)(ctr >> (8 * i));
   if (xwing_keypair(pk_e, s->eph_sk)) return PQM_ERR_RNG;
   if (xwing_encaps(ct1, s->ss1, peer_pk)) return PQM_ERR_RNG;
+  hs_mac(ct1 + XWING_CT_BYTES, g->hs1_out, NULL, hs1, PQM_HS1_BYTES - PQM_MAC_BYTES);
   sha3(hs1, PQM_HS1_BYTES, s->h1, 32);
   s->state = ST_WAIT_HS2;
   return PQM_OK;
@@ -114,18 +160,28 @@ int pqm_initiate(pqm_session *s, const pqm_identity *me, const uint8_t peer_pk[X
 
 const uint8_t *pqm_hs1_keyid(const uint8_t hs1[PQM_HS1_BYTES]) { return hs1; }
 
+int pqm_hs1_check(const pqm_gate *g, const uint8_t hs1[PQM_HS1_BYTES], uint64_t *ctr) {
+  uint8_t mac[PQM_MAC_BYTES];
+  hs_mac(mac, g->hs1_in, NULL, hs1, PQM_HS1_BYTES - PQM_MAC_BYTES);
+  if (crypto_verify16(mac, hs1 + PQM_HS1_BYTES - PQM_MAC_BYTES)) return PQM_ERR_AUTH;
+  *ctr = rd64(hs1 + PQM_KEYID_BYTES);
+  return PQM_OK;
+}
+
 int pqm_respond(pqm_session *s, const pqm_identity *me, const uint8_t peer_pk[XWING_PK_BYTES],
-                const uint8_t hs1[PQM_HS1_BYTES], uint8_t hs2[PQM_HS2_BYTES]) {
+                const pqm_gate *g, const uint8_t hs1[PQM_HS1_BYTES], uint8_t hs2[PQM_HS2_BYTES]) {
   uint8_t kid[PQM_KEYID_BYTES];
   pqm_keyid(kid, peer_pk);
   if (memcmp(kid, hs1, PQM_KEYID_BYTES) != 0) return PQM_ERR_UNKNOWN_PEER;
+  uint64_t ctr;
+  if (pqm_hs1_check(g, hs1, &ctr) != PQM_OK) return PQM_ERR_AUTH;
 
   memset(s, 0, sizeof *s);
   s->role = 1;
   s->me = me;
   memcpy(s->peer_pk, peer_pk, XWING_PK_BYTES);
 
-  const uint8_t *pk_e = hs1 + PQM_KEYID_BYTES, *ct1 = pk_e + XWING_PK_BYTES;
+  const uint8_t *pk_e = hs1 + PQM_KEYID_BYTES + 8, *ct1 = pk_e + XWING_PK_BYTES;
   uint8_t *ct2 = hs2, *ct3 = hs2 + XWING_CT_BYTES, *confirm = hs2 + 2 * XWING_CT_BYTES;
   uint8_t ss1[32], ss2[32], ss3[32], h1[32], th[32], n[24];
 
@@ -138,6 +194,7 @@ int pqm_respond(pqm_session *s, const pqm_identity *me, const uint8_t peer_pk[XW
 
   nonce_from_ctr(n, CONFIRM_CTR);
   crypto_aead_lock(NULL, confirm, s->k_send, n, th, 32, NULL, 0);
+  hs_mac(confirm + 16, g->hs2_out, h1, hs2, PQM_HS2_BYTES - PQM_MAC_BYTES);
 
   crypto_wipe(ss1, 32);
   crypto_wipe(ss2, 32);
@@ -146,10 +203,14 @@ int pqm_respond(pqm_session *s, const pqm_identity *me, const uint8_t peer_pk[XW
   return PQM_OK;
 }
 
-int pqm_finish(pqm_session *s, const uint8_t hs2[PQM_HS2_BYTES]) {
+int pqm_finish(pqm_session *s, const pqm_gate *g, const uint8_t hs2[PQM_HS2_BYTES]) {
   if (s->state != ST_WAIT_HS2) return PQM_ERR_STATE;
   const uint8_t *ct2 = hs2, *ct3 = hs2 + XWING_CT_BYTES, *confirm = hs2 + 2 * XWING_CT_BYTES;
   uint8_t ss2[32], ss3[32], th[32], n[24];
+
+  uint8_t mac[PQM_MAC_BYTES];
+  hs_mac(mac, g->hs2_in, s->h1, hs2, PQM_HS2_BYTES - PQM_MAC_BYTES);
+  if (crypto_verify16(mac, confirm + 16)) return PQM_ERR_AUTH;
 
   int bad = xwing_decaps(ss2, ct2, s->eph_sk);
   bad |= xwing_decaps(ss3, ct3, s->me->sk);

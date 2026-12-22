@@ -93,6 +93,11 @@ int main(void) {
   pqm_identity_new(&alice);
   pqm_identity_new(&bob);
   pqm_identity_new(&mallory);
+  static pqm_gate ga, gb, gm_as_bob, gm_as_alice;
+  pqm_gate_init(&ga, &alice, bob.pk);
+  pqm_gate_init(&gb, &bob, alice.pk);
+  pqm_gate_init(&gm_as_bob, &mallory, alice.pk);
+  uint64_t ctr;
 
   printf("pq-mesh protocol tests (MTU %d bytes, chunk %d)\n", PQM_MTU, PQM_CHUNK);
   pqm_fingerprint(fp, alice.pk);
@@ -101,15 +106,16 @@ int main(void) {
   printf("  bob   safety number: %s\n", fp);
 
   printf("\n1. Handshake over a lossy, reordering, duplicating mesh\n");
-  CHECK(pqm_initiate(&sa, &alice, bob.pk, hs1) == PQM_OK, "alice builds HS1");
+  CHECK(pqm_initiate(&sa, &alice, bob.pk, &ga, 7, hs1) == PQM_OK, "alice builds HS1");
   int ok = transmit(PQM_T_HS1, 1, hs1, sizeof hs1, &rx_b, got, &got_len, &st);
   CHECK(ok && got_len == PQM_HS1_BYTES && !memcmp(got, hs1, got_len), "HS1 reassembled intact at bob");
   uint8_t kid[PQM_KEYID_BYTES];
   pqm_keyid(kid, alice.pk);
   CHECK(!memcmp(pqm_hs1_keyid(got), kid, PQM_KEYID_BYTES), "bob identifies caller from contacts");
-  CHECK(pqm_respond(&sb, &bob, alice.pk, got, hs2) == PQM_OK, "bob answers with HS2");
+  CHECK(pqm_hs1_check(&gb, got, &ctr) == PQM_OK && ctr == 7, "bob checks the caller's MAC and counter");
+  CHECK(pqm_respond(&sb, &bob, alice.pk, &gb, got, hs2) == PQM_OK, "bob answers with HS2");
   ok = transmit(PQM_T_HS2, 2, hs2, sizeof hs2, &rx_a, got, &got_len, &st);
-  CHECK(ok && pqm_finish(&sa, got) == PQM_OK, "alice verifies bob's key confirmation");
+  CHECK(ok && pqm_finish(&sa, &ga, got) == PQM_OK, "alice verifies bob's key confirmation");
   printf("  handshake cost: %d radio packets, %d bytes on air (incl. losses + retries)\n",
          st.sent_frames, st.sent_bytes);
 
@@ -141,26 +147,41 @@ int main(void) {
   CHECK(pqm_open(&sa, r, rl, pt, &ptl) == PQM_ERR_AUTH, "own-direction key cannot open (no reflection)");
 
   printf("\n3. Man-in-the-middle: mallory answers alice's call pretending to be bob\n");
-  pqm_initiate(&sa, &alice, bob.pk, hs1);
+  pqm_initiate(&sa, &alice, bob.pk, &ga, 7, hs1);
   /* mallory cannot decapsulate ct1 (needs bob's secret), so she answers as if alice called her */
-  CHECK(pqm_respond(&sm, &mallory, alice.pk, hs1, hs2) == PQM_OK, "mallory forges an HS2");
-  CHECK(pqm_finish(&sa, hs2) == PQM_ERR_AUTH, "alice detects the forgery and aborts");
+  CHECK(pqm_respond(&sm, &mallory, alice.pk, &gm_as_bob, hs1, hs2) == PQM_ERR_AUTH,
+        "mallory's own keys don't even accept alice's call");
+  /* Worst case: a quantum attacker has broken X25519 and owns every gate key. */
+  CHECK(pqm_respond(&sm, &mallory, alice.pk, &gb, hs1, hs2) == PQM_OK,
+        "with stolen gate keys, mallory can build an HS2");
+  CHECK(pqm_finish(&sa, &ga, hs2) == PQM_ERR_AUTH, "alice still detects the forgery (post-quantum layer)");
 
   printf("\n4. Impersonation: mallory claims to be alice when calling bob\n");
   fake_alice = mallory;
   memcpy(fake_alice.pk, alice.pk, XWING_PK_BYTES); /* alice's public key, mallory's secret */
-  pqm_initiate(&sm2, &fake_alice, bob.pk, hs1);
-  CHECK(pqm_respond(&sb, &bob, alice.pk, hs1, hs2) == PQM_OK, "bob answers what looks like alice");
-  CHECK(pqm_finish(&sm2, hs2) == PQM_ERR_AUTH, "mallory cannot complete (no alice secret key)");
+  pqm_gate_init(&gm_as_alice, &fake_alice, bob.pk);
+  pqm_initiate(&sm2, &fake_alice, bob.pk, &gm_as_alice, 9, hs1);
+  CHECK(pqm_respond(&sb, &bob, alice.pk, &gb, hs1, hs2) == PQM_ERR_AUTH, "bob gives no answer");
+  pqm_initiate(&sm2, &fake_alice, bob.pk, &ga, 9, hs1);
+  CHECK(pqm_respond(&sb, &bob, alice.pk, &gb, hs1, hs2) == PQM_OK, "with stolen gate keys, bob answers");
+  CHECK(pqm_finish(&sm2, &ga, hs2) == PQM_ERR_AUTH, "mallory still cannot complete (post-quantum layer)");
 
   printf("\n5. Unknown callers and corrupted handshakes\n");
-  pqm_initiate(&sm, &mallory, bob.pk, hs1);
-  CHECK(pqm_respond(&sb, &bob, alice.pk, hs1, hs2) == PQM_ERR_UNKNOWN_PEER,
+  pqm_initiate(&sm, &mallory, bob.pk, &gm_as_bob, 1, hs1);
+  CHECK(pqm_respond(&sb, &bob, alice.pk, &gb, hs1, hs2) == PQM_ERR_UNKNOWN_PEER,
         "caller not in contacts is refused");
-  pqm_initiate(&sa, &alice, bob.pk, hs1);
-  pqm_respond(&sb, &bob, alice.pk, hs1, hs2);
+  pqm_initiate(&sa, &alice, bob.pk, &ga, 7, hs1);
+  pqm_respond(&sb, &bob, alice.pk, &gb, hs1, hs2);
   hs2[500] ^= 0x80;
-  CHECK(pqm_finish(&sa, hs2) == PQM_ERR_AUTH, "corrupted HS2 rejected");
+  CHECK(pqm_finish(&sa, &ga, hs2) == PQM_ERR_AUTH, "corrupted HS2 rejected");
+  hs2[500] ^= 0x80;
+  CHECK(pqm_finish(&sa, &ga, hs2) == PQM_OK, "and the untouched original still completes");
+  pqm_initiate(&sa, &alice, bob.pk, &ga, 8, hs1);
+  int refl = pqm_respond(&sm, &alice, bob.pk, &ga, hs1, hs2);
+  CHECK(refl != PQM_OK, "alice's own call reflected back at her is refused");
+  memcpy(got, hs1, sizeof hs1);
+  got[PQM_KEYID_BYTES] ^= 1;
+  CHECK(pqm_hs1_check(&gb, got, &ctr) == PQM_ERR_AUTH, "a recorded call with an edited counter is refused");
 
   printf("\n6. Reassembly robustness\n");
   queue q = {0};

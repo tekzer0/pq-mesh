@@ -107,3 +107,14 @@ int xwing_decaps(uint8_t ss[XWING_SS_BYTES], const uint8_t ct[XWING_CT_BYTES],
   crypto_wipe(ss_x, 32);
   return rc;
 }
+
+int xwing_static_dh(uint8_t out[32], const uint8_t sk[XWING_SK_BYTES],
+                    const uint8_t peer_pk[XWING_PK_BYTES]) {
+  xwing_expanded e;
+  uint8_t any = 0;
+  int rc = expand(&e, sk);
+  crypto_x25519(out, e.sk_x, peer_pk + MLKEM_PK);
+  crypto_wipe(&e, sizeof e);
+  for (int i = 0; i < 32; i++) any |= out[i];
+  return rc || !any ? -1 : 0; /* all-zero = low-order peer key */
+}

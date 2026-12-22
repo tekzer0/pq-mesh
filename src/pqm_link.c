@@ -20,24 +20,33 @@ static int send_hs(pqm_link *l, uint8_t type, const uint8_t *msg, size_t len) {
   return pqm_fragment(type, hs_id(type, msg, len), msg, len, l->emit, l->ctx);
 }
 
-void pqm_link_init(pqm_link *l, const pqm_identity *me, pqm_emit_fn emit, void *ctx) {
+void pqm_link_init(pqm_link *l, const pqm_identity *me, pqm_emit_fn emit,
+                   pqm_save_fn save, uint64_t tx_ctr, void *ctx) {
   memset(l, 0, sizeof *l);
   l->me = me;
   l->emit = emit;
+  l->save = save;
+  l->tx_ctr = tx_ctr;
   l->ctx = ctx;
   pqm_keyid(l->my_kid, me->pk);
 }
 
-void pqm_link_set_peer(pqm_link *l, const uint8_t *pk) {
+int pqm_link_set_peer(pqm_link *l, const uint8_t *pk, uint64_t rx_high) {
   const pqm_identity *me = l->me;
   pqm_emit_fn emit = l->emit;
+  pqm_save_fn save = l->save;
+  uint64_t tx_ctr = l->tx_ctr;
   void *ctx = l->ctx;
   crypto_wipe(l, sizeof *l);
-  pqm_link_init(l, me, emit, ctx);
-  if (!pk) return;
+  pqm_link_init(l, me, emit, save, tx_ctr, ctx);
+  if (!pk) return PQM_OK;
+  int rc = pqm_gate_init(&l->gate, me, pk);
+  if (rc != PQM_OK) return rc;
   memcpy(l->peer_pk, pk, XWING_PK_BYTES);
   pqm_keyid(l->peer_kid, pk);
+  l->rx_high = rx_high;
   l->have_peer = 1;
+  return PQM_OK;
 }
 
 int pqm_link_secure(const pqm_link *l) { return l->has_live; }
@@ -47,10 +56,17 @@ int pqm_link_announce(pqm_link *l) {
   return send_hs(l, PQM_T_ANNOUNCE, l->me->pk, XWING_PK_BYTES);
 }
 
-int pqm_link_call(pqm_link *l) {
+int pqm_link_call(pqm_link *l, uint64_t min_ctr) {
   if (!l->have_peer) return PQM_ERR_UNKNOWN_PEER;
-  int rc = pqm_initiate(&l->call, l->me, l->peer_pk, l->hs1);
-  if (rc != PQM_OK) return rc;
+  if (l->tx_ctr == UINT64_MAX) return PQM_ERR_STATE;
+  uint64_t ctr = l->tx_ctr + 1 > min_ctr ? l->tx_ctr + 1 : min_ctr;
+  if (l->save(ctr, l->rx_high, l->ctx)) return PQM_ERR_STATE;
+  l->tx_ctr = ctr;
+  int rc = pqm_initiate(&l->call, l->me, l->peer_pk, &l->gate, ctr, l->hs1);
+  if (rc != PQM_OK) {
+    pqm_link_hangup(l);
+    return rc;
+  }
   l->calling = 1;
   return send_hs(l, PQM_T_HS1, l->hs1, sizeof l->hs1);
 }
@@ -74,10 +90,7 @@ static int send_on(pqm_link *l, pqm_session *s, const uint8_t *pt, size_t len) {
 
 int pqm_link_send(pqm_link *l, const uint8_t *pt, size_t len) {
   if (l->has_live) return send_on(l, &l->live, pt, len);
-  pqm_staged *last = NULL;
-  for (int i = 0; i < PQM_STAGED; i++)
-    if (l->staged[i].used && (!last || l->staged[i].age > last->age)) last = &l->staged[i];
-  if (last) send_hs(l, PQM_T_HS2, last->hs2, sizeof last->hs2);
+  if (l->has_staged) send_hs(l, PQM_T_HS2, l->hs2, sizeof l->hs2);
   return PQM_ERR_STATE;
 }
 
@@ -94,32 +107,33 @@ static void go_live(pqm_link *l, const pqm_session *s) {
 static pqm_event on_hs1(pqm_link *l, const uint8_t *m) {
   if (!l->have_peer || memcmp(pqm_hs1_keyid(m), l->peer_kid, PQM_KEYID_BYTES))
     return PQM_EV_UNKNOWN_CALLER;
-  if (l->calling && memcmp(l->my_kid, l->peer_kid, PQM_KEYID_BYTES) < 0)
-    return PQM_EV_NONE; /* both called at once: ours wins, the peer answers it */
-
+  uint64_t ctr;
+  if (pqm_hs1_check(&l->gate, m, &ctr) != PQM_OK) return PQM_EV_BAD_HANDSHAKE;
+  /* From here on the message was really made by our peer, but it may be a recording. */
   uint8_t h1[32];
   sha3(m, PQM_HS1_BYTES, h1, 32);
-  for (int i = 0; i < PQM_SEEN_HS1 && i < l->used_n; i++)
-    if (!memcmp(l->used_h1[i], h1, 32)) return PQM_EV_NONE; /* replay of a finished call */
-
-  pqm_staged *slot = NULL;
-  for (int i = 0; i < PQM_STAGED; i++) {
-    pqm_staged *c = &l->staged[i];
-    if (c->used && !memcmp(c->h1, h1, 32)) {
-      send_hs(l, PQM_T_HS2, c->hs2, sizeof c->hs2);
-      return PQM_EV_CALL_REPEATED;
-    }
-    if (!slot || (slot->used && (!c->used || c->age < slot->age))) slot = c;
+  if (l->has_staged && !memcmp(l->staged_h1, h1, 32)) {
+    if (l->resends >= PQM_MAX_RESEND) return PQM_EV_NONE;
+    l->resends++;
+    send_hs(l, PQM_T_HS2, l->hs2, sizeof l->hs2);
+    return PQM_EV_CALL_REPEATED;
   }
-  slot->used = 0;
-  if (pqm_respond(&slot->s, l->me, l->peer_pk, m, slot->hs2) != PQM_OK) {
-    pqm_session_wipe(&slot->s);
+  if (ctr <= l->rx_high) return PQM_EV_NONE;
+  if (l->calling) { /* both called at once: the lower key id stays the caller */
+    if (memcmp(l->my_kid, l->peer_kid, PQM_KEYID_BYTES) < 0) return PQM_EV_NONE;
+    pqm_link_hangup(l);
+  }
+  if (l->save(l->tx_ctr, ctr, l->ctx)) return PQM_EV_NONE;
+  l->rx_high = ctr;
+  l->has_staged = 0;
+  if (pqm_respond(&l->staged, l->me, l->peer_pk, &l->gate, m, l->hs2) != PQM_OK) {
+    pqm_session_wipe(&l->staged);
     return PQM_EV_BAD_HANDSHAKE;
   }
-  memcpy(slot->h1, h1, 32);
-  slot->used = 1;
-  slot->age = ++l->clock;
-  send_hs(l, PQM_T_HS2, slot->hs2, sizeof slot->hs2);
+  memcpy(l->staged_h1, h1, 32);
+  l->has_staged = 1;
+  l->resends = 0;
+  send_hs(l, PQM_T_HS2, l->hs2, sizeof l->hs2);
   return PQM_EV_CALL_ANSWERED;
 }
 
@@ -132,7 +146,7 @@ static pqm_event on_hs2(pqm_link *l, const uint8_t *m) {
   }
   if (!l->calling) return PQM_EV_NONE;
   pqm_session t = l->call; /* work on a copy, so a forgery costs us nothing */
-  if (pqm_finish(&t, m) != PQM_OK) {
+  if (pqm_finish(&t, &l->gate, m) != PQM_OK) {
     pqm_session_wipe(&t);
     return PQM_EV_BAD_HANDSHAKE;
   }
@@ -167,21 +181,16 @@ static pqm_event on_data(pqm_link *l, const uint8_t *f, size_t len, const uint8_
       l->has_prev = 0;
     }
   } else if (l->has_prev && try_data(l, &l->prev, f, len, &opened, &n)) {
-  } else {
-    int i = 0;
-    while (i < PQM_STAGED &&
-           !(l->staged[i].used && try_data(l, &l->staged[i].s, f, len, &opened, &n)))
-      i++;
-    if (i == PQM_STAGED) return PQM_EV_BAD_DATA;
+  } else if (l->has_staged && try_data(l, &l->staged, f, len, &opened, &n)) {
     if (opened) { /* only the real peer can do this: promote */
-      go_live(l, &l->staged[i].s);
-      memcpy(l->used_h1[l->used_n % PQM_SEEN_HS1], l->staged[i].h1, 32);
-      if (++l->used_n >= 2 * PQM_SEEN_HS1) l->used_n -= PQM_SEEN_HS1;
-      crypto_wipe(l->staged, sizeof l->staged);
-      pqm_link_hangup(l);
+      go_live(l, &l->staged);
+      pqm_session_wipe(&l->staged);
+      l->has_staged = 0;
       l->has_done = 0;
       ev = PQM_EV_UP_CALLEE;
     }
+  } else {
+    return PQM_EV_BAD_DATA;
   }
   if (!opened) return PQM_EV_NONE;
   *out = l->pt;

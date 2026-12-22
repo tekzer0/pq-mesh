@@ -7,8 +7,9 @@ static double now(void){ struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); r
 int main(void){
   static pqm_identity a,b; static pqm_session sa,sb; static uint8_t hs1[PQM_HS1_BYTES],hs2[PQM_HS2_BYTES];
   pqm_identity_new(&a); pqm_identity_new(&b);
+  static pqm_gate ga,gb; pqm_gate_init(&ga,&a,b.pk); pqm_gate_init(&gb,&b,a.pk);
   const int N=20; double t0=now();
-  for(int i=0;i<N;i++){ pqm_initiate(&sa,&a,b.pk,hs1); pqm_respond(&sb,&b,a.pk,hs1,hs2); pqm_finish(&sa,hs2); }
+  for(int i=0;i<N;i++){ pqm_initiate(&sa,&a,b.pk,&ga,i+1,hs1); pqm_respond(&sb,&b,a.pk,&gb,hs1,hs2); pqm_finish(&sa,&ga,hs2); }
   double ms=(now()-t0)/N;
   int f1=(PQM_HS1_BYTES+PQM_CHUNK-1)/PQM_CHUNK, f2=(PQM_HS2_BYTES+PQM_CHUNK-1)/PQM_CHUNK;
   int bytes=PQM_HS1_BYTES+PQM_HS2_BYTES+(f1+f2)*PQM_FRAME_HDR;

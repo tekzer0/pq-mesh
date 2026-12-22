@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "pqm_link.h"
+#include "sha3.h"
 
 static int fails;
 static void check(int ok, const char *name) {
@@ -42,10 +43,21 @@ static void pump(void) {
     t = to_a; to_a.n = 0; feed_all(&a, &t);
   }
 }
+/* "Flash memory" for the counters: slot 0 = a, 1 = b. */
+static uint64_t nv_tx[2], nv_rx[2];
+static int nv_fail;
+static int store(uint64_t tx, uint64_t rx, void *ctx) {
+  int w = ctx == &to_b ? 0 : 1; /* a transmits into to_b */
+  if (nv_fail) return -1;
+  nv_tx[w] = tx; nv_rx[w] = rx;
+  return 0;
+}
+static void boot_a(void) { pqm_link_init(&a, &ia, push, store, nv_tx[0], &to_b); pqm_link_set_peer(&a, ib.pk, nv_rx[0]); }
+static void boot_b(void) { pqm_link_init(&b, &ib, push, store, nv_tx[1], &to_a); pqm_link_set_peer(&b, ia.pk, nv_rx[1]); }
 static void reset(void) {
   pqm_identity_new(&ia); pqm_identity_new(&ib);
-  pqm_link_init(&a, &ia, push, &to_b); pqm_link_set_peer(&a, ib.pk);
-  pqm_link_init(&b, &ib, push, &to_a); pqm_link_set_peer(&b, ia.pk);
+  memset(nv_tx, 0, sizeof nv_tx); memset(nv_rx, 0, sizeof nv_rx); nv_fail = 0;
+  boot_a(); boot_b();
   to_a.n = to_b.n = saved.n = junk.n = bad_hs = 0;
 }
 static int talk(void) { /* a real message crosses in both directions */
@@ -54,20 +66,22 @@ static int talk(void) { /* a real message crosses in both directions */
   pqm_link_send(&b, (const uint8_t *)"pong", 4); pump();
   return !strcmp(got_b, "ping") && !strcmp(got_a, "pong");
 }
-static void up(void) { reset(); pqm_link_call(&a); pump(); }
+static void up(void) { reset(); pqm_link_call(&a, 0); pump(); }
 static uint32_t rnd32(void) { uint32_t r; pqm_randombytes((uint8_t *)&r, 4); return r; }
 
-/* What a stranger can build knowing only public keys: a well-formed HS1 "from" ia. */
-static void forge_hs1(queue *q) {
-  static pqm_link m; static pqm_identity im;
-  pqm_identity_new(&im);
-  static uint8_t hs1[PQM_HS1_BYTES]; static pqm_session s;
-  pqm_initiate(&s, &im, ib.pk, hs1);
-  pqm_keyid(hs1, ia.pk);
-  /* fragment with the id rule by borrowing a link whose HS1 we overwrite */
-  pqm_link_init(&m, &im, push, q); pqm_link_set_peer(&m, ib.pk);
-  m.calling = 1; memcpy(m.hs1, hs1, sizeof hs1);
-  pqm_link_recall(&m);
+static void send_raw(uint8_t type, const uint8_t *msg, size_t n, queue *q) { /* valid msg_id */
+  uint8_t h[32]; sha3_ctx_t c;
+  sha3_init(&c, 32); sha3_update(&c, &type, 1); sha3_update(&c, msg, n); sha3_final(h, &c);
+  pqm_fragment(type, (uint32_t)h[0] | (uint32_t)h[1] << 8 | (uint32_t)h[2] << 16 | (uint32_t)h[3] << 24, msg, n, push, q);
+}
+/* A stranger's best HS1 "from" ia: public keys only, or with stolen gate keys. */
+static void forge_hs1(queue *q, const pqm_gate *stolen, uint64_t ctr) {
+  static uint8_t hs1[PQM_HS1_BYTES]; static pqm_session s; static pqm_gate g;
+  static pqm_identity im;
+  pqm_identity_new(&im); pqm_gate_init(&g, &im, ib.pk);
+  memcpy(im.pk, ia.pk, sizeof im.pk);
+  pqm_initiate(&s, &im, ib.pk, stolen ? stolen : &g, ctr, hs1);
+  send_raw(PQM_T_HS1, hs1, sizeof hs1, q);
 }
 
 int main(void) {
@@ -77,25 +91,47 @@ int main(void) {
   check(talk(), "messages flow both ways");
 
   printf("Finding 2: nothing unproven may touch a live session\n");
-  up(); for (int i = 0; i < 20; i++) forge_hs1(&junk);
-  feed_all(&b, &junk); to_a.n = 0;
+  up(); for (int i = 0; i < 20; i++) forge_hs1(&junk, NULL, 1000 + i);
+  feed_all(&b, &junk);
+  check(to_a.n == 0 && bad_hs == 20, "finding 1: 20 forged handshakes get zero packets back");
   check(talk(), "session survives 20 forged handshakes");
-  reset(); pqm_link_call(&a); saved = to_b; pump();
+  static pqm_gate stolen; stolen = a.gate; junk.n = 0;
+  for (int i = 0; i < 20; i++) forge_hs1(&junk, &stolen, 1000 + i);
+  feed_all(&b, &junk); to_a.n = 0;
+  check(talk(), "session survives even if the attacker broke X25519");
+  reset(); pqm_link_call(&a, 0); saved = to_b; pump();
   feed_all(&b, &saved);
   check(to_a.n == 0, "replay of the finished handshake gets no reply");
   check(talk(), "session survives the replay");
-  up(); pqm_link_call(&a); saved = to_b; pump(); check(talk(), "real re-handshake replaces the session");
-  for (int i = 0; i < 2; i++) { pqm_link_call(&a); pump(); }
+  up(); pqm_link_call(&a, 0); saved = to_b; pump(); check(talk(), "real re-handshake replaces the session");
+  for (int i = 0; i < 2; i++) { pqm_link_call(&a, 0); pump(); }
   feed_all(&b, &saved); to_a.n = 0;
   check(talk(), "older recorded handshake is harmless");
 
+  printf("Recorded calls and reboots\n");
+  up(); saved.n = 0; pqm_link_call(&a, 0); saved = to_b; pump();
+  boot_b(); feed_all(&b, &saved);
+  check(to_a.n == 0, "recorded call is still refused after the callee reboots");
+  boot_a(); pqm_link_call(&a, 0); pump();
+  check(talk(), "caller can still call after both reboot");
+  nv_tx[0] = 0; boot_a(); pqm_link_call(&a, 0); pump();
+  check(!pqm_link_calling(&b) && pqm_link_calling(&a), "caller with a lost counter is refused");
+  pqm_link_call(&a, 1797950000); pump();
+  check(talk(), "and recovers by using its clock");
+  reset(); nv_fail = 1;
+  check(pqm_link_call(&a, 0) < 0 && to_b.n == 0, "no call goes out if the counter can't be saved");
+  nv_fail = 0; pqm_link_call(&a, 0); saved = to_b; to_b.n = 0; nv_fail = 1; feed_all(&b, &saved);
+  check(to_a.n == 0, "no answer goes out if the counter can't be saved");
+  reset(); pqm_link_call(&a, 0); saved = to_b;
+  for (int i = 0; i < 50; i++) feed_all(&b, &saved);
+  check(to_a.n == 12 * (1 + PQM_MAX_RESEND), "repeating an unfinished call 50 times gets at most 5 answers");
   printf("Finding 2: retransmission is idempotent\n");
-  reset(); pqm_link_call(&a); saved = to_b; feed_all(&b, &saved); feed_all(&b, &saved);
+  reset(); pqm_link_call(&a, 0); saved = to_b; feed_all(&b, &saved); feed_all(&b, &saved);
   int same = to_a.n == 24;
   for (int i = 0; same && i < 12; i++) same = !memcmp(to_a.f[i].b, to_a.f[i + 12].b, to_a.f[i].n);
   check(same, "repeated HS1 gets a byte-identical HS2");
   to_b.n = 0; pump(); check(talk(), "and the session works");
-  reset(); pqm_link_call(&a); { queue *t = &saved; *t = to_b; to_b.n = 0; feed_all(&b, t); }
+  reset(); pqm_link_call(&a, 0); { queue *t = &saved; *t = to_b; to_b.n = 0; feed_all(&b, t); }
   saved = to_a; to_a.n = 0; feed_all(&a, &saved); to_b.n = 0; /* proof lost */
   check(pqm_link_secure(&a) && !pqm_link_secure(&b), "callee waits for proof when it is lost");
   pqm_link_send(&b, (const uint8_t *)"x", 1); pump();
@@ -103,7 +139,7 @@ int main(void) {
 
   printf("Finding 3: fragment poisoning\n");
   for (int k = 0; k < 13; k++) {
-    reset(); pqm_link_call(&a); saved = to_b; to_b.n = 0;
+    reset(); pqm_link_call(&a, 0); saved = to_b; to_b.n = 0;
     frame p = saved.f[k]; pqm_randombytes(p.b + 8, p.n - 8);
     feed(&b, &p); feed_all(&b, &saved); pump();
     if (!pqm_link_secure(&a)) { pqm_link_recall(&a); pump(); }
@@ -122,7 +158,7 @@ int main(void) {
   check(strlen(got_b) == 599 && got_b[0] == 'y', "longest message arrives");
 
   printf("Finding 3: buffer exhaustion\n");
-  reset(); pqm_link_call(&a); saved = to_b; to_b.n = 0;
+  reset(); pqm_link_call(&a, 0); saved = to_b; to_b.n = 0;
   /* Limit: until its 2nd fragment lands, a handshake tolerates 3 junk frames per real one.
      After that junk can only evict junk. A heavier flood at the start still blocks it. */
   for (int i = 0; i < saved.n; i++) {
@@ -136,24 +172,19 @@ int main(void) {
   check(strlen(got_b) == 500, "replayed old data frames cannot crowd out new ones");
 
   printf("Junk answers and simultaneous calls\n");
-  reset(); pqm_link_call(&a);
-  { static uint8_t z[PQM_HS2_BYTES]; static pqm_link m; pqm_identity im; pqm_identity_new(&im);
-    pqm_randombytes(z, sizeof z);
-    pqm_link_init(&m, &im, push, &junk); m.staged[0].used = 1; memcpy(m.staged[0].hs2, z, sizeof z);
-    pqm_link_send(&m, z, 1); /* nudge path emits that junk HS2 */ }
+  reset(); pqm_link_call(&a, 0);
+  { static uint8_t z[PQM_HS2_BYTES]; pqm_randombytes(z, sizeof z); send_raw(PQM_T_HS2, z, sizeof z, &junk); }
   feed_all(&a, &junk);
   check(bad_hs == 1 && pqm_link_calling(&a), "junk HS2 is noticed and ignored");
   pump(); check(talk(), "real answer still completes the call");
   int ok = 1;
-  for (int i = 0; i < 20; i++) { reset(); pqm_link_call(&a); pqm_link_call(&b); pump();
+  for (int i = 0; i < 20; i++) { reset(); pqm_link_call(&a, 0); pqm_link_call(&b, 0); pump();
     ok &= talk() && !pqm_link_calling(&a) && !pqm_link_calling(&b); }
   check(ok, "both sides calling at once gives one working session (20 runs)");
 
   printf("Impersonation\n");
-  reset(); forge_hs1(&junk); feed_all(&b, &junk);
-  check(!pqm_link_secure(&b), "forged caller never becomes a session");
-  printf("(known, not fixed here: it still made us send %d frames)\n", to_a.n);
-
+  reset(); stolen = a.gate; forge_hs1(&junk, &stolen, 5); feed_all(&b, &junk);
+  check(!pqm_link_secure(&b), "forged caller never becomes a session, even with stolen gate keys");
   printf(fails ? "LINK TESTS FAILED (%d)\n" : "ALL LINK TESTS PASSED (%d failures)\n", fails);
   return fails != 0;
 }

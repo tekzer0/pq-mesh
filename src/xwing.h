@@ -40,6 +40,11 @@ int xwing_decaps(uint8_t ss[XWING_SS_BYTES], const uint8_t ct[XWING_CT_BYTES],
 /* Platform RNG hook: return 0 on success. */
 int pqm_randombytes(uint8_t *out, size_t len);
 
+/* Static-static X25519 between two X-Wing identities (raw; feed it to a KDF). X-Wing
+   itself only ever does ephemeral-static X25519, so this value never appears there. */
+int xwing_static_dh(uint8_t out[32], const uint8_t sk[XWING_SK_BYTES],
+                    const uint8_t peer_pk[XWING_PK_BYTES]);
+
 #ifdef __cplusplus
 }
 #endif

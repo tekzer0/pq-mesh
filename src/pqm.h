@@ -8,16 +8,24 @@
  *   knows pk_B                                          knows pk_A (contact list)
  *   (pk_e, sk_e) <- X-Wing keygen (fresh, ephemeral)
  *   (ct1, ss1)  <- Encaps(pk_B)
- *   HS1 = keyid(pk_A) || pk_e || ct1   ------------->   ss1 <- Decaps(ct1, sk_B)
+ *   HS1 = keyid(pk_A) || ctr || pk_e || ct1 || mac1 -->  check mac1, then ctr is new
+ *                                                       ss1 <- Decaps(ct1, sk_B)
  *                                                       (ct2, ss2) <- Encaps(pk_e)
  *                                                       (ct3, ss3) <- Encaps(pk_A)
- *                                      <-------------   HS2 = ct2 || ct3 || confirm
+ *   check mac2                         <-------------   HS2 = ct2 || ct3 || confirm || mac2
  *   ss2 <- Decaps(ct2, sk_e); ss3 <- Decaps(ct3, sk_A); delete sk_e
  *
- *   th   = SHA3-256("pqm-v1-th" || pk_A || pk_B || SHA3-256(HS1) || ct2 || ct3)
- *   keys = SHAKE256("pqm-v1-keys" || ss1 || ss2 || ss3 || th) -> k_a2b || k_b2a
+ *   gate: g1 || g2 = SHAKE256("pqm-v2-gate" || X25519(sk_A, pk_B) || pk_A || pk_B)
+ *         mac1 = BLAKE2b-128(g1, HS1 without mac1)
+ *         mac2 = BLAKE2b-128(g2, SHA3-256(HS1) || HS2 without mac2)
+ *   th   = SHA3-256("pqm-v2-th" || pk_A || pk_B || SHA3-256(HS1) || ct2 || ct3)
+ *   keys = SHAKE256("pqm-v2-keys" || ss1 || ss2 || ss3 || th) -> k_a2b || k_b2a
  *   (the same SHAKE256 stream continues with f_a2b || f_b2a, the frame-tag keys)
  *   confirm = Poly1305 tag of XChaCha20-Poly1305(k_b2a, nonce=MAX, ad=th, "")
+ *
+ * The gate only stops strangers from wasting our airtime and CPU. It is classical
+ * (X25519), and nothing secret depends on it: whoever breaks it is back to facing
+ * the full post-quantum handshake.
  *
  * ss1 proves B, ss3 proves A, ss2 (ephemeral) gives forward secrecy.
  * This is the KEM-only "KK" pattern used by post-quantum Noise / KEMTLS designs.
@@ -38,8 +46,9 @@ extern "C" {
 
 #define PQM_VERSION 2 /* v2: keyed tag on every data frame */
 #define PQM_KEYID_BYTES 8
-#define PQM_HS1_BYTES (PQM_KEYID_BYTES + XWING_PK_BYTES + XWING_CT_BYTES) /* 2344 */
-#define PQM_HS2_BYTES (2 * XWING_CT_BYTES + 16)                           /* 2256 */
+#define PQM_MAC_BYTES 16
+#define PQM_HS1_BYTES (PQM_KEYID_BYTES + 8 + XWING_PK_BYTES + XWING_CT_BYTES + PQM_MAC_BYTES) /* 2368 */
+#define PQM_HS2_BYTES (2 * XWING_CT_BYTES + 16 + PQM_MAC_BYTES) /* 2272 */
 #define PQM_DATA_OVERHEAD (8 + 16) /* counter + tag */
 
 /* ---- radio framing ---- */
@@ -91,13 +100,26 @@ void pqm_keyid(uint8_t out[PQM_KEYID_BYTES], const uint8_t pk[XWING_PK_BYTES]);
 /* Human-checkable safety number, e.g. "3F2A-91C0-...". out must hold 40 bytes. */
 void pqm_fingerprint(char out[40], const uint8_t pk[XWING_PK_BYTES]);
 
+/* Per-contact keys for the handshake MACs. Compute once per contact (it is slow). */
+typedef struct {
+  uint8_t hs1_out[32], hs2_in[32]; /* calls we make */
+  uint8_t hs1_in[32], hs2_out[32]; /* calls we receive */
+} pqm_gate;
+int pqm_gate_init(pqm_gate *g, const pqm_identity *me, const uint8_t peer_pk[XWING_PK_BYTES]);
+
+/* ctr must be higher than in any earlier call by this identity, across reboots. */
 int pqm_initiate(pqm_session *s, const pqm_identity *me, const uint8_t peer_pk[XWING_PK_BYTES],
-                 uint8_t hs1[PQM_HS1_BYTES]);
+                 const pqm_gate *g, uint64_t ctr, uint8_t hs1[PQM_HS1_BYTES]);
 /* Responder: read who is calling (look this key id up in your contacts first). */
 const uint8_t *pqm_hs1_keyid(const uint8_t hs1[PQM_HS1_BYTES]);
+/* Cheap check before any KEM work. On PQM_OK the caller must still refuse a *ctr that
+   is not higher than the last one accepted from this contact. */
+int pqm_hs1_check(const pqm_gate *g, const uint8_t hs1[PQM_HS1_BYTES], uint64_t *ctr);
 int pqm_respond(pqm_session *s, const pqm_identity *me, const uint8_t peer_pk[XWING_PK_BYTES],
-                const uint8_t hs1[PQM_HS1_BYTES], uint8_t hs2[PQM_HS2_BYTES]);
-int pqm_finish(pqm_session *s, const uint8_t hs2[PQM_HS2_BYTES]);
+                const pqm_gate *g, const uint8_t hs1[PQM_HS1_BYTES], uint8_t hs2[PQM_HS2_BYTES]);
+/* PQM_ERR_AUTH with s untouched if mac2 is wrong (junk: keep waiting); s is wiped if the
+   post-quantum confirmation fails. */
+int pqm_finish(pqm_session *s, const pqm_gate *g, const uint8_t hs2[PQM_HS2_BYTES]);
 
 int pqm_seal(pqm_session *s, const uint8_t *pt, size_t len, uint8_t *out, size_t *out_len);
 int pqm_open(pqm_session *s, const uint8_t *in, size_t len, uint8_t *out, size_t *out_len);

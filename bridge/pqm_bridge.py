@@ -34,7 +34,7 @@ HERE = Path(__file__).resolve().parent
 
 # ---- constants mirrored from src/pqm.h / src/pqm_link.h ----
 PK_BYTES = 1216
-HS1_BYTES = 2344
+HS1_BYTES = 2368
 T_HS1, T_HS2, T_DATA, T_ANNOUNCE = 1, 2, 3, 4
 MAX_TEXT = 32 * 188 - 24
 OK = 0
@@ -60,13 +60,14 @@ def load_lib(path=None):
     if lib.pqm_ffi_version() != PROTOCOL:
         sys.exit("The pq-mesh library is a different version from this script. Rebuild it (make lib / make dll).")
     lib.EMIT = C.CFUNCTYPE(None, P, S, P)
+    lib.SAVE = C.CFUNCTYPE(C.c_int, C.c_uint64, C.c_uint64, P)
     sig = {
         "pqm_ffi_identity_size": ([], S), "pqm_ffi_link_size": ([], S),
         "pqm_ffi_identity_from_seed": ([P, P], C.c_int), "pqm_ffi_identity_pk": ([P], P),
         "pqm_fingerprint": ([P, P], None),
-        "pqm_link_init": ([P, P, lib.EMIT, P], None), "pqm_link_set_peer": ([P, P], None),
+        "pqm_link_init": ([P, P, lib.EMIT, lib.SAVE, C.c_uint64, P], None), "pqm_link_set_peer": ([P, P, C.c_uint64], C.c_int),
         "pqm_link_secure": ([P], C.c_int), "pqm_link_calling": ([P], C.c_int),
-        "pqm_link_announce": ([P], C.c_int), "pqm_link_call": ([P], C.c_int),
+        "pqm_link_announce": ([P], C.c_int), "pqm_link_call": ([P, C.c_uint64], C.c_int),
         "pqm_link_recall": ([P], C.c_int), "pqm_link_hangup": ([P], None),
         "pqm_link_send": ([P, P, S], C.c_int),
         "pqm_link_feed": ([P, P, S, C.POINTER(P), C.POINTER(S)], C.c_int),
@@ -81,18 +82,22 @@ class PqmNode:
     """Transport-independent pq-mesh endpoint. `send_frame(bytes)` puts one frame on the air.
     All protocol decisions live in src/pqm_link.c, shared with the ESP32 firmware."""
 
-    def __init__(self, lib, seed, peer_pk, send_frame, say=print, save_peer=lambda pk: None):
-        self.L, self.send_frame, self.say, self.save_peer = lib, send_frame, say, save_peer
+    def __init__(self, lib, state, send_frame, say=print, save=lambda: None):
+        """`state` is a dict: seed (hex), peer (hex or None), tx_ctr, rx_high {key id: counter}.
+        `save` must write it to disk before returning, and raise if it can't."""
+        self.L, self.state, self.send_frame, self.say, self.save = lib, state, send_frame, say, save
         self.stats = dict(tx_frames=0, rx_frames=0, msgs_out=0, msgs_in=0, bad_handshakes=0, bad_data=0)
         self.lock = threading.RLock()
         self.me = C.create_string_buffer(lib.pqm_ffi_identity_size())
         self.link = C.create_string_buffer(lib.pqm_ffi_link_size())
-        lib.pqm_ffi_identity_from_seed(self.me, seed)
+        lib.pqm_ffi_identity_from_seed(self.me, bytes.fromhex(state["seed"]))
         self.pk = C.string_at(lib.pqm_ffi_identity_pk(self.me), PK_BYTES)
         self._emit = lib.EMIT(self._on_emit)  # keep a reference: C holds this pointer
-        lib.pqm_link_init(self.link, self.me, self._emit, None)
+        self._save = lib.SAVE(self._on_save)
+        lib.pqm_link_init(self.link, self.me, self._emit, self._save, state.setdefault("tx_ctr", 0), None)
         self.heard_pk = None
-        self.set_peer(peer_pk)
+        peer = state.get("peer")
+        self.set_peer(bytes.fromhex(peer) if peer else None)
         self.hs1_sent = 0.0
         self.hs1_tries = 0
         self.jitter = 0.0
@@ -101,13 +106,28 @@ class PqmNode:
         self.stats["tx_frames"] += 1
         self.send_frame(C.string_at(p, n))
 
+    def _on_save(self, tx_ctr, rx_high, ctx):  # called by C before a call is made or answered
+        try:
+            self.state["tx_ctr"] = tx_ctr
+            self.state.setdefault("rx_high", {})[self.fp(self.peer_pk)] = rx_high
+            self.save()
+            return 0
+        except Exception as e:
+            self.say(f"! can't save the replay counter ({e}); not sending")
+            return -1
+
     # ---- helpers ----
     secure = property(lambda self: bool(self.L.pqm_link_secure(self.link)))
     waiting_hs2 = property(lambda self: bool(self.L.pqm_link_calling(self.link)))
 
     def set_peer(self, pk):
+        """The replay counter of a contact is kept even after /forget."""
+        high = self.state.get("rx_high", {}).get(self.fp(pk), 0) if pk else 0
+        if self.L.pqm_link_set_peer(self.link, pk, high) != OK:
+            self.say("! that public key is not valid")
+            pk = None
         self.peer_pk = pk
-        self.L.pqm_link_set_peer(self.link, pk)
+        self.state["peer"] = pk.hex() if pk else None
 
     def fp(self, pk):
         out = C.create_string_buffer(40)
@@ -125,7 +145,9 @@ class PqmNode:
             if not self.heard_pk:
                 return self.say("Haven't heard a /hello yet.")
             self.set_peer(self.heard_pk)
-            self.save_peer(self.peer_pk)
+            if not self.peer_pk:
+                return
+            self.save()
             self.say(f"Saved peer: {self.fp(self.peer_pk)}")
 
     def _arm(self):  # random spread, so two nodes that called at once don't collide again
@@ -136,7 +158,7 @@ class PqmNode:
             if not self.peer_pk:
                 return self.say("No peer saved. Use /hello on both sides, then /trust.")
             self.say(f"Calling peer: sending {HS1_BYTES} bytes...")
-            if self.L.pqm_link_call(self.link) < 0:
+            if self.L.pqm_link_call(self.link, int(time.time())) < 0:
                 return self.say("handshake init failed")
             self.hs1_tries = 1
             self._arm()
@@ -213,7 +235,7 @@ class PqmNode:
         elif line == "/forget":
             with self.lock:
                 self.set_peer(None)
-            self.save_peer(None)
+                self.save()
             self.say("Peer forgotten.")
         elif line == "/stats":
             self.say(" ".join(f"{k}={v}" for k, v in self.stats.items()) + f" secure={self.secure}")
@@ -255,12 +277,15 @@ def main():
     except OSError:
         pass
 
-    def save():
-        state_path.write_text(json.dumps(state))
+    def save():  # write a new file, then swap: a crash can't corrupt the identity or counters
+        tmp = state_path.with_suffix(".tmp")
+        with open(tmp, "w") as fh:
+            fh.write(json.dumps(state))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, state_path)
 
-    def save_peer(pk):
-        state["peer"] = pk.hex() if pk else None
-        save()
+    save()
 
     save()
     print("Connecting to the Meshtastic node...")
@@ -282,8 +307,7 @@ def main():
     def say(s):
         print("\n" + s)
 
-    peer = bytes.fromhex(state["peer"]) if state.get("peer") else None
-    node = PqmNode(lib, bytes.fromhex(state["seed"]), peer, txq.put, say, save_peer)
+    node = PqmNode(lib, state, txq.put, say, save)
 
     def on_receive(packet, interface):
         d = packet.get("decoded", {})
@@ -294,8 +318,8 @@ def main():
     me = iface.getMyNodeInfo() or {}
     print(f"Radio: {me.get('user', {}).get('longName', 'Meshtastic node')}  |  "
           f"this identity: {node.fp(node.pk)}")
-    if peer:
-        print(f"Trusted peer: {node.fp(peer)}")
+    if node.peer_pk:
+        print(f"Trusted peer: {node.fp(node.peer_pk)}")
     print("Type /help. Ctrl+C to quit.")
 
     def ticker():

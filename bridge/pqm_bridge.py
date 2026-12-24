@@ -42,6 +42,7 @@ OK = 0
  EV_UNKNOWN_CALLER, EV_BAD_HANDSHAKE, EV_BAD_DATA) = range(10)
 PROTOCOL = 2
 PRIVATE_APP = 256
+ACK = b"\x06"  # one byte, sent back for every message received
 
 
 def load_lib(path=None):
@@ -211,7 +212,10 @@ class PqmNode:
                 self.say("! ignored a forged or corrupted handshake")
             elif ev == EV_BAD_DATA:
                 self.stats["bad_data"] += 1  # quiet: normal on a shared channel
-            if ev in (EV_MESSAGE, EV_UP_CALLEE) and data:
+            if ev == EV_MESSAGE and data == ACK:
+                self.say("(delivered)")
+            elif ev in (EV_MESSAGE, EV_UP_CALLEE) and data:
+                self.L.pqm_link_send(self.link, ACK, 1)
                 self.stats["msgs_in"] += 1
                 sig = f"   (rssi {rssi} dBm, snr {snr} dB)" if rssi is not None else ""
                 self.say(f"peer: {data.decode(errors='replace')}{sig}")

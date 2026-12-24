@@ -120,6 +120,7 @@ These are bench numbers with artificial loss, not a range test, and not over Mes
 ## Roadmap
 
 1. **ESP32-C6 firmware (RISC-V)**, *working:* [`firmware/unit-c6l`](firmware/unit-c6l) runs the whole stack on M5Stack Unit C6L nodes (ESP32-C6 + SX1262). Tested between two real nodes on 2026-12-23, including with no computer attached. The full handshake takes about 5 seconds over the air. So far this is short-range testing only; range and multi-hop tests come next.
+   **MeshCore companion**, *working on two Unit C6L boards:* [`firmware/meshcore`](firmware/meshcore) puts pq-mesh inside MeshCore's own firmware, so paired radios exchange post-quantum encrypted texts from the normal phone app. Direct range only.
 2. **Meshtastic bridge**, *working:* [`bridge/`](bridge) runs pq-mesh on Linux or Windows and carries its frames over any stock Meshtastic node on the `PRIVATE_APP` port, so they cross existing public meshes untouched. This is the path to running on the Librem 5 v2.
 3. **Librem 5 v2 app (RISC-V, PureOS).** A phone client that pairs with a LoRa node, so that with the cellular kill switch **off** you can still message privately over the mesh, with no carrier, no cloud and no metadata at a provider.
 4. Over-the-air contact exchange, hidden caller ID, rekeying, and an external review.
@@ -128,7 +129,7 @@ These are bench numbers with artificial loss, not a range test, and not over Mes
 
 ```
 make test       # native; first run fetches pinned, audited dependencies (scripts/fetch-deps.sh)
-make riscv64    # needs riscv64-linux-gnu-gcc + qemu-riscv64-static
+make riscv64    # needs riscv64-linux-gnu-gcc and g++, plus qemu-riscv64-static
 make fuzz       # coverage-guided fuzzing of the packet parsers (needs clang)
 make lib        # shared library for the Meshtastic bridge (make dll for Windows)
 ```

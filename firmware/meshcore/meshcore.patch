@@ -1,0 +1,150 @@
+diff --git a/examples/companion_radio/MyMesh.cpp b/examples/companion_radio/MyMesh.cpp
+index 2ca0c97..00c2dbb 100644
+--- a/examples/companion_radio/MyMesh.cpp
++++ b/examples/companion_radio/MyMesh.cpp
+@@ -514,6 +514,13 @@ void MyMesh::sendFloodScoped(const mesh::GroupChannel& channel, mesh::Packet* pk
+ void MyMesh::onMessageRecv(const ContactInfo &from, mesh::Packet *pkt, uint32_t sender_timestamp,
+                            const char *text) {
+   markConnectionActive(from); // in case this is from a server, and we have a connection
++#ifdef PQ_MESH
++  // Make ordinary texts look different, so nobody can pass one off as post-quantum encrypted.
++  if (pq.chat.isPaired(from.id.pub_key) || strncmp(text, "[PQ", 3) == 0) {
++    queueMessage(from, TXT_TYPE_PLAIN, pkt, sender_timestamp, NULL, 0, "[PQ info] The next text was NOT post-quantum encrypted:");
++    sender_timestamp++;
++  }
++#endif
+   queueMessage(from, TXT_TYPE_PLAIN, pkt, sender_timestamp, NULL, 0, text);
+ }
+ 
+@@ -816,7 +823,43 @@ void MyMesh::onControlDataRecv(mesh::Packet *packet) {
+   if (_listener) _listener->onControlDataRecv(packet);
+ }
+ 
++#ifdef PQ_MESH
++void MyMesh::pqSend(const uint8_t* payload, size_t len) {
++  mesh::Packet* pkt = createRawData(payload, len);
++  if (pkt) sendZeroHop(pkt);   // if the pool is empty, it counts as a lost packet
++}
++
++void MyMesh::pqShow(const uint8_t contact[32], uint32_t timestamp, const char* text) {
++  static mesh::Packet pkt;    // only its SNR and route type are read
++  pkt.header = ROUTE_TYPE_DIRECT;
++  pkt.path_len = 0;
++  pkt._snr = (int8_t)(_radio->getLastSNR() * 4);
++  ContactInfo* known = lookupContactByPubKey(contact, PUB_KEY_SIZE);
++  static ContactInfo unknown;
++  if (!known) {               // deleted from the contact list, but still paired
++    unknown = ContactInfo();
++    memcpy(unknown.id.pub_key, contact, PUB_KEY_SIZE);
++    known = &unknown;
++  }
++  queueMessage(*known, TXT_TYPE_PLAIN, &pkt, timestamp ? timestamp : getRTCClock()->getCurrentTimeUnique(), NULL, 0, text);
++}
++
++void MyMesh::pqConfirm(uint32_t ack) {
++  uint32_t trip_time = 0;
++  out_frame[0] = PUSH_CODE_SEND_CONFIRMED;
++  memcpy(&out_frame[1], &ack, 4);
++  memcpy(&out_frame[5], &trip_time, 4);
++  _serial->writeFrame(out_frame, 9);
++}
++#endif
++
+ void MyMesh::onRawDataRecv(mesh::Packet *packet) {
++#ifdef PQ_MESH
++  if (pq.ready() && packet->payload_len > 0 && packet->payload[0] == 'Q') {
++    pq.chat.onRadio(packet->payload, packet->payload_len);
++    return;
++  }
++#endif
+   if (packet->payload_len + 4 > sizeof(out_frame)) {
+     MESH_DEBUG_PRINTLN("onRawDataRecv(), payload_len too long: %d", packet->payload_len);
+     return;
+@@ -996,6 +1039,9 @@ void MyMesh::begin() {
+   radio_driver.setRxBoostedGainMode(_prefs.rx_boosted_gain);
+ 
+   board.attachDynamicPrefs(_prefs.getCustom());
++#ifdef PQ_MESH
++  pq.begin(this, self_id.pub_key);
++#endif
+ 
+   MESH_DEBUG_PRINTLN("RX Boosted Gain Mode: %s",
+                      radio_driver.getRxBoostedGainMode() ? "Enabled" : "Disabled");
+@@ -1140,6 +1186,22 @@ void MyMesh::handleCmdFrame(size_t len) {
+         result = sendCommandData(*recipient, msg_timestamp, attempt, txt_type, text, est_timeout);
+         expected_ack = 0; // no Ack expected
+       } else {
++#ifdef PQ_MESH
++        PqChat::Result r = pq.ready() ? pq.chat.onUserText(recipient->id.pub_key, msg_timestamp, text, &expected_ack, &est_timeout)
++                                      : PqChat::NOT_MINE;
++        if (r == PqChat::REFUSED) {
++          writeErrFrame(ERR_CODE_ILLEGAL_ARG);
++          return;
++        }
++        if (r == PqChat::ACCEPTED) {
++          out_frame[0] = RESP_CODE_SENT;
++          out_frame[1] = 0;
++          memcpy(&out_frame[2], &expected_ack, 4);
++          memcpy(&out_frame[6], &est_timeout, 4);
++          _serial->writeFrame(out_frame, 10);
++          return;
++        }
++#endif
+         result = sendMessage(*recipient, msg_timestamp, attempt, text, expected_ack, est_timeout);
+       }
+       // TODO: add expected ACK to table
+@@ -2593,6 +2655,9 @@ void MyMesh::checkSerialInterface() {
+ 
+ void MyMesh::loop() {
+   BaseChatMesh::loop();
++#ifdef PQ_MESH
++  pq.loop();
++#endif
+ 
+   if (_cli_rescue) {
+     checkCLIRescueCmd();
+diff --git a/examples/companion_radio/MyMesh.h b/examples/companion_radio/MyMesh.h
+index 28694b8..558082d 100644
+--- a/examples/companion_radio/MyMesh.h
++++ b/examples/companion_radio/MyMesh.h
+@@ -70,6 +70,10 @@
+ #include <helpers/TransportKeyStore.h>
+ #include <helpers/MeshEventListener.h>
+ 
++#ifdef PQ_MESH
++#include "pq/PqMeshCore.h"
++#endif
++
+ /* -------------------------------------------------------------------------------------- */
+ 
+ #define REQ_TYPE_GET_STATUS             0x01 // same as _GET_STATS
+@@ -100,6 +104,15 @@ public:
+   void loop();
+   void handleCmdFrame(size_t len);
+ 
++#ifdef PQ_MESH
++  PqMeshCore pq;
++  bool pqRadioIdle() const { return _mgr->getOutboundTotal() == 0 && _radio->isInRecvMode(); }
++  uint32_t pqFrameAirtime() { return _radio->getEstAirtimeFor(PQM_MTU + PQ_TRAILER + 2); }
++  void pqSend(const uint8_t* payload, size_t len);
++  void pqShow(const uint8_t contact[32], uint32_t timestamp, const char* text);  // timestamp 0 = now
++  void pqConfirm(uint32_t ack);
++#endif
++
+   void enterCLIRescue() override;
+   void savePrefs() override {
+     _prefs.node_lat = sensors.node_lat;
+diff --git a/examples/companion_radio/main.cpp b/examples/companion_radio/main.cpp
+index 57a33c1..4f56577 100644
+--- a/examples/companion_radio/main.cpp
++++ b/examples/companion_radio/main.cpp
+@@ -138,6 +138,9 @@ static void loopDuringDisplayRefresh();
+ 
+ void setup() {
+   Serial.begin(115200);
++#if defined(PQ_MESH) && ARDUINO_USB_CDC_ON_BOOT
++  Serial.setTxTimeoutMs(10);   // on a charger nobody reads USB: don't wait for them
++#endif
+   board.begin();
+ 
+ #ifdef HAS_EXTERNAL_WATCHDOG

@@ -21,12 +21,20 @@ $(BUILD)/pqm_bench: tools/pqm_bench.c $(LIBSRC) src/*.h
 third_party/.ok:
 	sh scripts/fetch-deps.sh && touch $@
 
-test: all
-	@for t in $(TESTS); do $(RUN) ./$(BUILD)/$$t || exit 1; done
+test: all $(BUILD)/test_pqchat
+	@for t in $(TESTS) test_pqchat; do $(RUN) ./$(BUILD)/$$t || exit 1; done
+
+# The MeshCore chat layer, built with the frame size it uses on MeshCore.
+CXX ?= c++
+MC_FLAGS = -DPQM_MTU=179 -DPQM_REASM_SLOTS=2
+$(BUILD)/test_pqchat: tests/test_pqchat.cpp firmware/meshcore/pq/PqChat.cpp firmware/meshcore/pq/PqChat.h $(LIBSRC) src/*.h third_party/.ok
+	@mkdir -p $(BUILD)/mc
+	@for f in $(LIBSRC); do $(CC) $(PQM_FLAGS) $(MC_FLAGS) $(CFLAGS) -c -o $(BUILD)/mc/$$(basename $$f .c).o $$f || exit 1; done
+	$(CXX) -std=c++17 -Wall $(filter -I%,$(PQM_FLAGS)) $(MC_FLAGS) $(CFLAGS) -o $@ tests/test_pqchat.cpp firmware/meshcore/pq/PqChat.cpp $(BUILD)/mc/*.o
 
 # Cross-build for 64-bit RISC-V Linux (same ISA family as the Librem 5 v2) and run under QEMU.
 riscv64:
-	$(MAKE) CC=riscv64-linux-gnu-gcc CFLAGS="-O2 -static" BUILD=build/riscv64 RUN=qemu-riscv64-static test
+	$(MAKE) CC=riscv64-linux-gnu-gcc CXX=riscv64-linux-gnu-g++ CFLAGS="-O2 -static" BUILD=build/riscv64 RUN=qemu-riscv64-static test
 
 clean:
 	rm -rf build

@@ -53,7 +53,9 @@ extern "C" {
 #define PQM_DATA_OVERHEAD (8 + 16) /* counter + tag */
 
 /* ---- radio framing ---- */
+#ifndef PQM_MTU              /* both ends must be built with the same value */
 #define PQM_MTU 200          /* bytes per radio packet we allow ourselves (Meshtastic max ~233) */
+#endif
 #define PQM_FRAME_HDR 8      /* 'Q' | type | msg_id[4] | idx | count */
 #define PQM_CHUNK (PQM_MTU - PQM_FRAME_HDR)
 #define PQM_FTAG 4           /* data frames carry a keyed tag after the header */
@@ -61,7 +63,9 @@ extern "C" {
 #define PQM_MAX_DATA (PQM_MAX_FRAGS * PQM_DCHUNK - PQM_DATA_OVERHEAD) /* longest plaintext */
 #define PQM_MAX_FRAGS 32
 #define PQM_MAX_MSG (PQM_MAX_FRAGS * PQM_CHUNK)
+#ifndef PQM_REASM_SLOTS
 #define PQM_REASM_SLOTS 4
+#endif
 
 enum {
   PQM_T_HS1 = 1, PQM_T_HS2 = 2, PQM_T_DATA = 3, PQM_T_ANNOUNCE = 4, /* public key broadcast */

@@ -305,8 +305,6 @@ def main():
         os.replace(tmp, state_path)
 
     save()
-
-    save()
     print("Connecting to the Meshtastic node...")
     if a.host:
         iface = meshtastic.tcp_interface.TCPInterface(hostname=a.host)
@@ -315,11 +313,19 @@ def main():
 
     txq = queue.Queue()
 
+    # We pace frames ourselves, so switch off the Python library's own packet queue. It keeps
+    # every packet it hasn't seen acknowledged, sends them again with the next one, and waits
+    # when it thinks the node is full. That stalled handshakes for tens of seconds.
+    iface._queueHasFreeSpace = lambda: True
+
     def tx_worker():  # pace frames so the node's transmit queue never overflows
         while True:
             f = txq.get()
+            start = time.time()
+            iface.queue.clear()
             iface.sendData(f, portNum=PRIVATE_APP, channelIndex=a.channel, wantAck=False)
-            time.sleep(a.gap)
+            # sendData itself takes about a second on Windows 11, so count that in the gap
+            time.sleep(max(0.05, a.gap - (time.time() - start)))
 
     threading.Thread(target=tx_worker, daemon=True).start()
 

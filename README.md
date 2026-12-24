@@ -90,6 +90,18 @@ confirm  = Poly1305 tag of XChaCha20-Poly1305(k_b2a, nonce = 2^64-1, ad = th, ""
 | 20% | 99.4% | 38 |
 | 30% | 86.8% | 46 |
 
+Measured on two M5Stack Unit C6L boards (SF7, 250 kHz), side by side, with the firmware told to ignore a random share of received packets. 12 handshakes per level, each followed by one message:
+
+| Packets ignored | Sessions up | Message confirmed | Median handshake | Slowest |
+|---|---|---|---|---|
+| 0% | 12/12 | 12/12 | 4.9 s | 4.9 s |
+| 5% | 12/12 | 12/12 | 8.9 s | 12.8 s |
+| 10% | 12/12 | 12/12 | 10.4 s | 25.7 s |
+| 20% | 12/12 | 12/12 | 14.3 s | 25.7 s |
+| 30% | 12/12 | 11/12 | 16.9 s | 41.8 s |
+
+These are bench numbers with artificial loss, not a range test, and not over Meshtastic.
+
 **Security profile:** ML-KEM-768 is NIST Level 3, combined with X25519. This is not a CNSA 2.0 profile, which calls for ML-KEM-1024. X-Wing is fixed to ML-KEM-768, so a Level 5 variant would need a different KEM construction.
 
 **Identity check:** each identity has a 128-bit safety number (for example `22A9-D89A-CBA8-36FB-…`). Compare it in person or over a trusted channel once, just as you would in Signal.

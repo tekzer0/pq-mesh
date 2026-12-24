@@ -102,21 +102,19 @@ Measured on two M5Stack Unit C6L boards (SF7, 250 kHz), side by side, with the f
 
 These are bench numbers with artificial loss, not a range test, and not over Meshtastic.
 
-**Over real Meshtastic** (2026-12-24): the bridge driving two Unit C6L boards with stock Meshtastic 2.7.26, side by side on a private channel and their own frequency slot, zero hops, 10 dBm, from a Windows 11 PC. 92 handshakes, each followed by one 50-character message. "Extra loss" is added on purpose, on top of the roughly 3% of packets this setup lost by itself.
+**Over real Meshtastic** (2026-12-24): the bridge driving two Unit C6L boards with stock Meshtastic 2.7.26, side by side on a private channel and their own frequency slot, zero hops, 10 dBm, from a Windows 11 PC. Each run starts from nothing: a new handshake, then one 50-character message. "Extra loss" is added on purpose, on top of the 2.6% of packets this setup lost by itself.
 
-| Preset | Extra loss | Handshakes completed | Median | Slowest | Airtime, caller / callee | Message confirmed |
+| Preset | Extra loss | Message confirmed | Handshake, median / slowest | Until confirmed, median / slowest | Airtime, both sides | Frames, both sides |
 |---|---|---|---|---|---|---|
-| LongFast | 0% | 12/12 | 63 s | 483 s | 26.0 / 24.3 s | 9/12 |
-| LongFast | 10% | 10/10 | 114 s | 205 s | 31.7 / 26.6 s | 6/10 |
-| LongFast | 20% | 10/10 | 313 s | 776 s | 38.7 / 30.7 s | 4/10 |
-| MediumFast | 0% | 10/10 | 26 s | 120 s | 7.3 / 7.0 s | 10/10 |
-| MediumFast | 10% | 9/10 | 60 s | 103 s | 8.0 / 8.0 s | 4/10 |
-| MediumFast | 20% | 8/10 | 116 s | 183 s | 10.1 / 9.3 s | 4/10 |
-| ShortFast | 0% | 9/10 | 25 s | 29 s | 2.3 / 2.1 s | 9/10 |
-| ShortFast | 10% | 10/10 | 44 s | 86 s | 2.7 / 2.3 s | 10/10 |
-| ShortFast | 20% | 10/10 | 56 s | 88 s | 3.1 / 3.2 s | 5/10 |
+| LongFast | 0% | 10/10 | 72 / 112 s | 78 / 118 s | 52 s | 30 |
+| LongFast | 10% | 10/10 | 107 / 128 s | 113 / 134 s | 62 s | 37 |
+| LongFast | 20% | 8/8 | 141 / 211 s | 154 / 216 s | 69 s | 44 |
+| MediumFast | 0% | 6/6 | 20 / 32 s | 22 / 34 s | 15 s | 30 |
+| MediumFast | 20% | 6/6 | 69 / 73 s | 72 / 97 s | 20 s | 43 |
+| ShortFast | 0% | 6/6 | 11 / 14 s | 12 / 15 s | 4.8 s | 29 |
+| ShortFast | 20% | 6/6 | 24 / 48 s | 27 / 49 s | 6.2 s | 40 |
 
-Two things to read from this. The long times are mostly waiting, not transmitting: a lost request is only repeated after a long timeout, and Meshtastic's Python library adds about a second per frame on Windows 11. And **the bridge sends each message only once**, so on a lossy link many are never confirmed; the firmware versions do retry. Multi-hop, range and busy public meshes are still untested.
+All 52 messages were confirmed and shown exactly once. The airtime is calculated from the frame sizes, for one hop. An earlier version of the bridge, measured the same day, sent each message only once and waited too long before asking for missing pieces: 88 of 92 handshakes finished, and at 20% extra loss only 13 of 30 messages were confirmed. Multi-hop, range and busy public meshes are still untested.
 
 **Security profile:** ML-KEM-768 is NIST Level 3, combined with X25519. This is not a CNSA 2.0 profile, which calls for ML-KEM-1024. X-Wing is fixed to ML-KEM-768, so a Level 5 variant would need a different KEM construction.
 
@@ -129,7 +127,6 @@ Two things to read from this. The long times are mostly waiting, not transmittin
 - **Replay counters must be kept.** Each identity's call counter is saved before every call. A node restored from an old backup is refused by its contacts until its counter catches up. The bridge avoids this by using its clock.
 - Long-term keys are exchanged out of band. Over-the-air contact exchange with fingerprint confirmation is next.
 - The caller's 8-byte key ID is visible in HS1, so an observer can link handshakes to a caller. Encrypting it is on the roadmap.
-- The Meshtastic bridge doesn't resend messages that weren't confirmed yet, and it's slow to repeat a lost handshake request.
 - There's no automatic rekeying yet. A session should be replaced well before 2^64 messages, which in practice means "periodically".
 - There's no side-channel hardening beyond what the underlying libraries provide (mlkem-native and Monocypher are constant time).
 - It hasn't had an independent review. **Reviews and attacks are welcome. Please open an issue.**

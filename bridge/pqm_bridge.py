@@ -20,11 +20,13 @@ SPDX-License-Identifier: MIT
 """
 import argparse
 import ctypes as C
+import hashlib
 import json
 import os
 import queue
 import random
 import secrets
+import struct
 import sys
 import threading
 import time
@@ -36,13 +38,13 @@ HERE = Path(__file__).resolve().parent
 PK_BYTES = 1216
 HS1_BYTES = 2368
 T_HS1, T_HS2, T_DATA, T_ANNOUNCE = 1, 2, 3, 4
-MAX_TEXT = 32 * 188 - 24
+MAX_TEXT = 32 * 188 - 24 - 9
 OK = 0
 (EV_NONE, EV_ANNOUNCE, EV_CALL_ANSWERED, EV_CALL_REPEATED, EV_UP_CALLER, EV_UP_CALLEE, EV_MESSAGE,
  EV_UNKNOWN_CALLER, EV_BAD_HANDSHAKE, EV_BAD_DATA, EV_FILLING_IN) = range(11)
 PROTOCOL = 2
 PRIVATE_APP = 256
-ACK = b"\x06"  # one byte, sent back for every message received
+M_TEXT, M_ACK = 1, 6  # first byte inside an encrypted message: text = id(4) time(4) text, ack = id(4)
 
 
 def load_lib(path=None):
@@ -65,7 +67,7 @@ def load_lib(path=None):
     sig = {
         "pqm_ffi_identity_size": ([], S), "pqm_ffi_link_size": ([], S),
         "pqm_ffi_identity_from_seed": ([P, P], C.c_int), "pqm_ffi_identity_pk": ([P], P),
-        "pqm_fingerprint": ([P, P], None),
+        "pqm_fingerprint": ([P, P], None), "pqm_keyid": ([P, P], None),
         "pqm_link_init": ([P, P, lib.EMIT, lib.SAVE, C.c_uint64, P], None), "pqm_link_set_peer": ([P, P, C.c_uint64], C.c_int),
         "pqm_link_secure": ([P], C.c_int), "pqm_link_calling": ([P], C.c_int),
         "pqm_link_announce": ([P], C.c_int), "pqm_link_call": ([P, C.c_uint64], C.c_int),
@@ -83,12 +85,20 @@ class PqmNode:
     """Transport-independent pq-mesh endpoint. `send_frame(bytes)` puts one frame on the air.
     All protocol decisions live in src/pqm_link.c, shared with the ESP32 firmware."""
 
-    def __init__(self, lib, state, send_frame, say=print, save=lambda: None):
+    def __init__(self, lib, state, send_frame, say=print, save=lambda: None, gap=2.0, idle=lambda: True,
+                 clock=time.time):
         """`state` is a dict: seed (hex), peer (hex or None), tx_ctr, rx_high {key id: counter}.
-        `save` must write it to disk before returning, and raise if it can't."""
+        `save` must write it to disk before returning, and raise if it can't.
+        `gap` is the time one full frame takes; all waiting times follow from it.
+        `idle()` says whether everything given to `send_frame` has gone out."""
         self.L, self.state, self.send_frame, self.say, self.save = lib, state, send_frame, say, save
         self.stats = dict(tx_frames=0, rx_frames=0, msgs_out=0, msgs_in=0, bad_handshakes=0, bad_data=0)
         self.lock = threading.RLock()
+        self.gap, self.idle, self.clock = gap, idle, clock
+        self.out = []  # messages not confirmed yet, oldest first
+        self.acks, self.seen = [], []
+        self.quiet = self.staged_at = self.called_at = 0.0  # quiet: when the channel last did something
+        self.tries, self.jitter, self.reproof = 0, 0.0, False
         self.me = C.create_string_buffer(lib.pqm_ffi_identity_size())
         self.link = C.create_string_buffer(lib.pqm_ffi_link_size())
         lib.pqm_ffi_identity_from_seed(self.me, bytes.fromhex(state["seed"]))
@@ -99,11 +109,6 @@ class PqmNode:
         self.heard_pk = None
         peer = state.get("peer")
         self.set_peer(bytes.fromhex(peer) if peer else None)
-        self.hs1_sent = 0.0
-        self.hs1_tries = 0
-        self.last_rx = 0.0
-        self.reproof_at = None
-        self.jitter = 0.0
 
     def _on_emit(self, p, n, ctx):
         self.stats["tx_frames"] += 1
@@ -132,6 +137,11 @@ class PqmNode:
         self.peer_pk = pk
         self.state["peer"] = pk.hex() if pk else None
 
+    def keyid(self, pk):
+        out = C.create_string_buffer(8)
+        self.L.pqm_keyid(out, pk)
+        return out.raw
+
     def fp(self, pk):
         out = C.create_string_buffer(40)
         self.L.pqm_fingerprint(out, pk)
@@ -147,64 +157,138 @@ class PqmNode:
         with self.lock:
             if not self.heard_pk:
                 return self.say("Haven't heard a /hello yet.")
+            if self.out and self.heard_pk != self.peer_pk:
+                self._fail("the trusted key changed")
+            self.acks.clear()
             self.set_peer(self.heard_pk)
             if not self.peer_pk:
                 return
             self.save()
             self.say(f"Saved peer: {self.fp(self.peer_pk)}")
 
-    def _arm(self):  # random spread, so two nodes that called at once don't collide again
-        self.hs1_sent, self.jitter = time.time(), random.random()
-
     def connect(self):
         with self.lock:
             if not self.peer_pk:
                 return self.say("No peer saved. Use /hello on both sides, then /trust.")
             self.say(f"Calling peer: sending {HS1_BYTES} bytes...")
+            self.quiet = self.called_at = self.clock()
+            self.tries, self.jitter = 1, random.random()
             if self.L.pqm_link_call(self.link, int(time.time())) < 0:
-                return self.say("handshake init failed")
-            self.hs1_tries = 1
-            self._arm()
+                self.tries = 0
+                self._fail("could not start the handshake")
 
     def send_text(self, text):
+        """Queue a message. It is sent when a session is up (a handshake starts by itself if
+        needed) and repeated until the other side confirms it. Never sent unencrypted."""
         with self.lock:
             pt = text.encode()
             if len(pt) > MAX_TEXT:
                 return self.say(f"Too long ({len(pt)} bytes, limit {MAX_TEXT}). Nothing was sent.")
-            if self.L.pqm_link_send(self.link, pt, len(pt)) < 0:
-                return self.say("No secure session yet. Use /connect first (your message was not sent).")
+            if not self.peer_pk:
+                return self.say("No peer saved. Use /hello on both sides, then /trust. Nothing was sent.")
+            if len(self.out) >= 8:
+                return self.say("Still working on your earlier messages. This one was not sent.")
+            ts = struct.pack("<I", int(time.time()))
+            mid = hashlib.blake2b(ts + secrets.token_bytes(8) + pt, digest_size=4).digest()
+            self.out.append(dict(id=mid, data=bytes([M_TEXT]) + mid + ts + pt, tries=0, renewed=False, wait_up=False))
             self.stats["msgs_out"] += 1
 
-    MAX_TRIES = 12
+    def _fail(self, why):
+        if self.out:
+            self.say(f"NOT confirmed ({len(self.out)} message{'s' * (len(self.out) > 1)}): {why}. "
+                     "Nothing was sent unencrypted.")
+        else:
+            self.say(f"Failed: {why}.")
+        self.out.clear()
 
-    def tick(self, timeout=30.0, quiet=None):
-        """Call periodically. Asks for lost pieces when nothing arrived for `timeout` seconds, or
-        sooner (`quiet` seconds) if the answer has started but stopped short."""
+    MAX_CALLS = 12
+
+    def tick(self):
+        """Call several times a second. All repeats and timeouts happen here."""
         with self.lock:
-            now = time.time()
-            if self.reproof_at and now >= self.reproof_at:  # in case our first proof was lost
-                self.reproof_at = None
-                self.L.pqm_link_send(self.link, None, 0)
-            if not self.waiting_hs2:
+            now, g = self.clock(), self.gap
+            if not self.idle():
+                self.quiet = now
                 return
-            quiet = timeout / 4 if quiet is None else quiet
-            stalled = self.L.pqm_link_answer_started(self.link) and now - max(self.last_rx, self.hs1_sent) > quiet
-            if not stalled and now - self.hs1_sent <= timeout * (1 + self.jitter / 2):
+            if not self.peer_pk:
                 return
-            if self.hs1_tries < self.MAX_TRIES:
-                self.hs1_tries += 1
-                self._arm()
-                self.say(f"Answer incomplete, asking for what is missing (try {self.hs1_tries}/{self.MAX_TRIES})...")
-                self.L.pqm_link_recall(self.link)
-            else:
-                self.L.pqm_link_hangup(self.link)
-                self.say("Handshake timed out. Is the peer powered and in range?")
+            past = now - self.quiet
+            # Both ends see the channel go quiet together, so each gets its own turn.
+            first = self.keyid(self.pk) < self.keyid(self.peer_pk)  # same rule as pqm_link.c
+            turn = 0 if first else 0.4 * g
+            if self.acks and self.secure:
+                if past > turn:
+                    a = bytes([M_ACK]) + self.acks.pop(0)
+                    self.L.pqm_link_send(self.link, a, len(a))
+                return
+            if self.waiting_hs2:
+                # If both sides called at once, the lower key asks first and the other leaves room.
+                wait = 5 * g + 1 if self.L.pqm_link_answer_started(self.link) else (6 if first else 20) * g + 3
+                if past <= wait + self.jitter * g:
+                    return
+                if self.tries < self.MAX_CALLS:
+                    self.tries += 1
+                    self.jitter, self.quiet = random.random(), now
+                    self.say(f"Answer incomplete, asking for what is missing (try {self.tries}/{self.MAX_CALLS})...")
+                    self.L.pqm_link_recall(self.link)
+                else:
+                    self.L.pqm_link_hangup(self.link)
+                    self._fail("the other side did not answer. Is it powered and in range?")
+                return
+            if self.reproof and past > 3 * g + turn:  # in case our first proof was lost
+                self.reproof = False
+                if not self.out:
+                    self.L.pqm_link_send(self.link, None, 0)
+                return
+            if not self.out:
+                return
+            o = self.out[0]
+            if not self.secure or o["wait_up"]:
+                # if we just answered a call from them, give them time to finish it
+                if past > (8 * g + 3 if self.staged_at else 0.3 * g + turn):
+                    self.staged_at = 0.0
+                    self.connect()
+                return
+            if past <= ((3 if first else 5) * g + 3 + self.jitter * g if o["tries"] else 0.3 * g + turn):
+                return
+            if o["tries"] >= 4:
+                if o["renewed"]:
+                    return self._fail("the other side never confirmed it (it may still have arrived)")
+                o["renewed"] = o["wait_up"] = True  # maybe they restarted: make a new session
+                return
+            o["tries"] += 1
+            self.jitter, self.quiet, self.reproof = random.random(), now, False
+            if self.L.pqm_link_send(self.link, o["data"], len(o["data"])) < 0:
+                o["wait_up"] = True
+
+    def _session_up(self):
+        self.tries, self.staged_at = 0, 0.0
+        for o in self.out:
+            o["wait_up"], o["tries"] = False, 0
+
+    def _message(self, data, sig):
+        if data[0] == M_ACK and len(data) == 5:
+            for o in self.out:
+                if o["id"] == data[1:]:
+                    self.out.remove(o)
+                    self.say("(delivered)")
+                    break
+        elif data[0] == M_TEXT and len(data) >= 9:
+            mid = data[1:5]
+            if mid not in self.acks:
+                self.acks.append(mid)
+            if mid not in self.seen:  # else: our confirmation was lost; confirm again, show once
+                self.seen = (self.seen + [mid])[-32:]
+                self.stats["msgs_in"] += 1
+                self.say(f"peer: {data[9:].decode(errors='replace')}{sig}")
+        else:
+            self.say("(a message in a format this version doesn't know; update the bridge on both sides)")
 
     # ---- receive path ----
     def on_frame(self, frame, rssi=None, snr=None):
         with self.lock:
             self.stats["rx_frames"] += 1
-            self.last_rx = time.time()
+            self.quiet = self.clock()
             p, n = C.c_void_p(), C.c_size_t()
             ev = self.L.pqm_link_feed(self.link, frame, len(frame), C.byref(p), C.byref(n))
             data = C.string_at(p, n.value) if p.value and n.value else b""
@@ -213,12 +297,15 @@ class PqmNode:
                 self.say(f"Heard a node announcing. Safety number: {self.fp(data)}\n"
                          "Compare it with the other side's /id. If it matches, type /trust.")
             elif ev == EV_CALL_ANSWERED:
+                self.staged_at = self.clock()
                 self.say("Incoming handshake answered. Waiting for the caller to prove its identity.")
             elif ev == EV_UP_CALLER:
-                self.reproof_at = time.time() + 20
-                self.say(f"Post-quantum session up {time.time() - self.hs1_sent:.1f} s after calling. "
+                self.reproof = True
+                self._session_up()
+                self.say(f"Post-quantum session up {self.clock() - self.called_at:.1f} s after calling. "
                          "Peer proved its identity; messages are now end-to-end encrypted.")
             elif ev == EV_UP_CALLEE:
+                self._session_up()
                 self.say("Caller proved its identity. Post-quantum session up.")
             elif ev == EV_UNKNOWN_CALLER:
                 self.say("Handshake from an unknown key. Refused.")
@@ -227,20 +314,15 @@ class PqmNode:
                 self.say("! ignored a forged or corrupted handshake")
             elif ev == EV_BAD_DATA:
                 self.stats["bad_data"] += 1  # quiet: normal on a shared channel
-            if ev == EV_MESSAGE and data == ACK:
-                self.say("(delivered)")
-            elif ev in (EV_MESSAGE, EV_UP_CALLEE) and data:
-                self.L.pqm_link_send(self.link, ACK, 1)
-                self.stats["msgs_in"] += 1
-                sig = f"   (rssi {rssi} dBm, snr {snr} dB)" if rssi is not None else ""
-                self.say(f"peer: {data.decode(errors='replace')}{sig}")
+            if ev in (EV_MESSAGE, EV_UP_CALLEE) and data:
+                self._message(data, f"   (rssi {rssi} dBm, snr {snr} dB)" if rssi is not None else "")
 
     def command(self, line):
         line = line.strip()
         if not line:
             return
         if line == "/help":
-            self.say("/id /hello /trust /connect /stats /forget  - anything else is sent encrypted")
+            self.say("/id /hello /trust /connect /stats /forget  - anything else is sent encrypted (a handshake starts by itself if needed)")
         elif line == "/id":
             self.say(f"This node: {self.fp(self.pk)}")
             if self.peer_pk:
@@ -253,6 +335,9 @@ class PqmNode:
             self.connect()
         elif line == "/forget":
             with self.lock:
+                if self.out:
+                    self._fail("peer forgotten")
+                self.acks.clear()
                 self.set_peer(None)
                 self.save()
             self.say("Peer forgotten.")
@@ -317,6 +402,7 @@ def main():
     # every packet it hasn't seen acknowledged, sends them again with the next one, and waits
     # when it thinks the node is full. That stalled handshakes for tens of seconds.
     iface._queueHasFreeSpace = lambda: True
+    iface.is_windows11 = False  # or it sleeps a second after every write; 0.1 s is enough
 
     def tx_worker():  # pace frames so the node's transmit queue never overflows
         while True:
@@ -324,15 +410,16 @@ def main():
             start = time.time()
             iface.queue.clear()
             iface.sendData(f, portNum=PRIVATE_APP, channelIndex=a.channel, wantAck=False)
-            # sendData itself takes about a second on Windows 11, so count that in the gap
-            time.sleep(max(0.05, a.gap - (time.time() - start)))
+            full = min(1.0, (len(f) + 24) / 224)  # short frames need less time on the air
+            time.sleep(max(0.05, a.gap * (0.25 + 0.75 * full) - (time.time() - start)))
+            txq.task_done()
 
     threading.Thread(target=tx_worker, daemon=True).start()
 
     def say(s):
         print("\n" + s)
 
-    node = PqmNode(lib, state, txq.put, say, save)
+    node = PqmNode(lib, state, txq.put, say, save, gap=a.gap, idle=lambda: txq.unfinished_tasks == 0)
 
     def on_receive(packet, interface):
         d = packet.get("decoded", {})
@@ -349,8 +436,8 @@ def main():
 
     def ticker():
         while True:
-            time.sleep(1)
-            node.tick(timeout=max(30.0, 40 * a.gap))
+            time.sleep(0.1)
+            node.tick()
 
     threading.Thread(target=ticker, daemon=True).start()
     try:

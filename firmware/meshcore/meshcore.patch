@@ -1,5 +1,5 @@
 diff --git a/examples/companion_radio/MyMesh.cpp b/examples/companion_radio/MyMesh.cpp
-index 2ca0c97..00c2dbb 100644
+index 2ca0c97c..111612b4 100644
 --- a/examples/companion_radio/MyMesh.cpp
 +++ b/examples/companion_radio/MyMesh.cpp
 @@ -514,6 +514,13 @@ void MyMesh::sendFloodScoped(const mesh::GroupChannel& channel, mesh::Packet* pk
@@ -8,7 +8,7 @@ index 2ca0c97..00c2dbb 100644
    markConnectionActive(from); // in case this is from a server, and we have a connection
 +#ifdef PQ_MESH
 +  // Make ordinary texts look different, so nobody can pass one off as post-quantum encrypted.
-+  if (pq.chat.isPaired(from.id.pub_key) || strncmp(text, "[PQ", 3) == 0) {
++  if (pq.isPaired(from.id.pub_key) || strncmp(text, "[PQ", 3) == 0) {
 +    queueMessage(from, TXT_TYPE_PLAIN, pkt, sender_timestamp, NULL, 0, "[PQ info] The next text was NOT post-quantum encrypted:");
 +    sender_timestamp++;
 +  }
@@ -53,7 +53,7 @@ index 2ca0c97..00c2dbb 100644
  void MyMesh::onRawDataRecv(mesh::Packet *packet) {
 +#ifdef PQ_MESH
 +  if (pq.ready() && packet->payload_len > 0 && packet->payload[0] == 'Q') {
-+    pq.chat.onRadio(packet->payload, packet->payload_len);
++    pq.chat->onRadio(packet->payload, packet->payload_len);
 +    return;
 +  }
 +#endif
@@ -75,7 +75,7 @@ index 2ca0c97..00c2dbb 100644
          expected_ack = 0; // no Ack expected
        } else {
 +#ifdef PQ_MESH
-+        PqChat::Result r = pq.ready() ? pq.chat.onUserText(recipient->id.pub_key, msg_timestamp, text, &expected_ack, &est_timeout)
++        PqChat::Result r = pq.ready() ? pq.chat->onUserText(recipient->id.pub_key, msg_timestamp, text, &expected_ack, &est_timeout)
 +                                      : PqChat::NOT_MINE;
 +        if (r == PqChat::REFUSED) {
 +          writeErrFrame(ERR_CODE_ILLEGAL_ARG);
@@ -104,7 +104,7 @@ index 2ca0c97..00c2dbb 100644
    if (_cli_rescue) {
      checkCLIRescueCmd();
 diff --git a/examples/companion_radio/MyMesh.h b/examples/companion_radio/MyMesh.h
-index 28694b8..558082d 100644
+index 28694b8c..558082df 100644
 --- a/examples/companion_radio/MyMesh.h
 +++ b/examples/companion_radio/MyMesh.h
 @@ -70,6 +70,10 @@
@@ -135,7 +135,7 @@ index 28694b8..558082d 100644
    void savePrefs() override {
      _prefs.node_lat = sensors.node_lat;
 diff --git a/examples/companion_radio/main.cpp b/examples/companion_radio/main.cpp
-index 57a33c1..4f56577 100644
+index 57a33c17..4f565775 100644
 --- a/examples/companion_radio/main.cpp
 +++ b/examples/companion_radio/main.cpp
 @@ -138,6 +138,9 @@ static void loopDuringDisplayRefresh();

@@ -8,10 +8,11 @@ class MyMesh;
 
 class PqMeshCore : public PqHost {
 public:
-  PqChat chat;
+  PqChat* chat = nullptr; /* about 50 KB, so it goes in PSRAM on boards that have it */
   void begin(MyMesh* mesh, const uint8_t self_pub_key[32]);
   void loop();
   bool ready() const { return _ready; }
+  bool isPaired(const uint8_t contact[32]) const { return _ready && chat->isPaired(contact); }
 
   bool findContact(const uint8_t prefix[4], uint8_t contact[32]) override;
   void showNotice(const uint8_t contact[32], const char* text) override;

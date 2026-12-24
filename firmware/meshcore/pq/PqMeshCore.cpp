@@ -2,6 +2,7 @@
 #include "PqMeshCore.h"
 
 #include <Preferences.h>
+#include <new>
 
 #include "../MyMesh.h"
 #include "bootloader_random.h"
@@ -36,13 +37,17 @@ void PqMeshCore::begin(MyMesh* mesh, const uint8_t self[32]) {
   _mesh = mesh;
   uint8_t seed[32], contact[32];
   static uint8_t pk[XWING_PK_BYTES];
+  void* mem = psramFound() ? ps_malloc(sizeof(PqChat)) : nullptr;
+  if (!mem) mem = malloc(sizeof(PqChat));
+  if (!mem) return;
+  chat = new (mem) PqChat;
   if (!nvs.begin("pqmc", false)) return; /* no storage: stay plain MeshCore, pair nobody */
   if (nvs.getBytes("seed", seed, 32) != 32) {
     hw_random(seed, 32);
     if (nvs.putBytes("seed", seed, 32) != 32) return;
   }
   bool paired = nvs.getBytes("peer", pk, sizeof pk) == sizeof pk && nvs.getBytes("contact", contact, 32) == 32;
-  _ready = chat.begin(this, seed, self, nvs.getULong64("txctr", 0), paired ? pk : nullptr, paired ? contact : nullptr);
+  _ready = chat->begin(this, seed, self, nvs.getULong64("txctr", 0), paired ? pk : nullptr, paired ? contact : nullptr);
   memset(seed, 0, sizeof seed);
 }
 
@@ -52,10 +57,10 @@ void PqMeshCore::loop() {
   rf_on = true; /* setup() has started Bluetooth by the time loop() runs */
 #endif
   bool idle = _mesh->pqRadioIdle();
-  chat.tick(millis(), _mesh->pqFrameAirtime(), idle);
+  chat->tick(millis(), _mesh->pqFrameAirtime(), idle);
   if (idle) {
     uint8_t p[PQM_MTU + PQ_TRAILER];
-    size_t n = chat.nextPacket(p);
+    size_t n = chat->nextPacket(p);
     if (n) _mesh->pqSend(p, n);
   }
 }

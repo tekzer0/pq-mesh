@@ -13,6 +13,7 @@
  *   /forget   erase the saved peer
  *   /press    same as pressing the button
  *   /msg TEXT set what the button sends (up to 50 characters, remembered)
+ *   /loss N   for testing: ignore N percent of received packets (not remembered)
  *   anything else is sent as an encrypted message
  *
  * Or with no computer at all, once two nodes trust each other: power both from any USB
@@ -71,6 +72,7 @@ static bool have_heard = false;
 static pqm_link lnk; /* all protocol decisions live in src/pqm_link.c, shared with the bridge */
 static uint32_t call_ms = 0, call_wait_ms = 0, call_start = 0;
 static int call_tries = 0;
+#define CALL_TRIES 12
 
 static char button_text[51] = "Hello World. PQE, what?"; /* change it with /msg; fits the screen */
 static bool button_msg = false; /* send button_text as soon as the session is up */
@@ -91,6 +93,7 @@ static struct {
   uint32_t tx_pkts, rx_pkts, rx_bad, msgs_in, msgs_out, bad_hs, bad_data;
 } st;
 
+static uint32_t test_loss = 0; /* percent of received packets to ignore, for testing */
 static char line[512];
 static size_t line_len = 0;
 
@@ -311,6 +314,9 @@ static void handle_line(char *s) {
       prefs.putString("btnmsg", button_text);
     }
     Serial.printf("Button message: %s\n", button_text);
+  } else if (!strncmp(s, "/loss ", 6)) {
+    test_loss = constrain(atoi(s + 6), 0, 90);
+    Serial.printf("Test mode: ignoring %lu%% of received packets\n", (unsigned long)test_loss);
   } else if (!strcmp(s, "/press")) {
     on_button();
   } else if (!strcmp(s, "/stats")) {
@@ -367,6 +373,7 @@ static void poll_radio(void) {
     st.rx_bad++;
     return;
   }
+  if (test_loss && esp_random() % 100 < test_loss) return;
   st.rx_pkts++;
   last_rx_ms = millis();
   const uint8_t *m;
@@ -384,6 +391,7 @@ static void poll_radio(void) {
       Serial.printf("\nIncoming handshake answered in %lu ms (RISC-V crypto + airtime).\n", ms);
       Serial.println("Waiting for the caller to prove its identity.");
       break;
+    case PQM_EV_FILLING_IN: Serial.println("\n(resent only the lost pieces)"); break;
     case PQM_EV_CALL_REPEATED: Serial.println("\nCaller missed our answer; sent it again."); break;
     case PQM_EV_UP_CALLER:
       Serial.printf("\nPost-quantum session up. Whole handshake: %lu ms.\n", (unsigned long)(millis() - call_start));
@@ -522,10 +530,12 @@ void loop() {
     ack_wait_at = send_button_text();
     prompt();
   }
-  if (pqm_link_calling(&lnk) && millis() - call_ms > call_wait_ms && !channel_busy()) {
-    if (call_tries < 3) {
+  /* Ask for lost pieces after a full timeout, or early if the answer started and then stopped. */
+  bool stalled = pqm_link_answer_started(&lnk) && millis() - last_rx_ms > 700 && millis() - call_ms > 700;
+  if (pqm_link_calling(&lnk) && (stalled || millis() - call_ms > call_wait_ms) && !channel_busy()) {
+    if (call_tries < CALL_TRIES) {
       call_tries++;
-      Serial.printf("\nNo answer yet, resending handshake (try %d/3)...\n", call_tries);
+      Serial.printf("\nAnswer incomplete, asking for what is missing (try %d/%d)...\n", call_tries, CALL_TRIES);
       tx_begin();
       pqm_link_recall(&lnk);
       tx_end();

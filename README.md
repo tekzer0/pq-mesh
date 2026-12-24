@@ -47,7 +47,7 @@ The X-Wing implementation matches the **official test vectors** from the IETF dr
 | Caller's automatic proof | 24 B + 4 B | 1 |
 | Each message afterward | text + 24 B, + 4 B per packet | usually 1 |
 
-That's about 4 s of airtime on Meshtastic ShortFast, about 11 s on MediumFast and about 36 s on LongFast. A handshake happens once per contact, and sessions can last for days, after which every message is roughly the size of a normal mesh message. The CPU work is about 2 ms for both sides together on a desktop.
+Including Meshtastic's own packet overhead, that's a calculated 4.5 s of airtime on ShortFast, 14 s on MediumFast and 47 s on LongFast, for each hop. That's a lot for a busy LongFast mesh, so prefer a faster preset. A handshake happens once per contact, and sessions can last for days, after which every message is roughly the size of a normal mesh message. The CPU work is about 2 ms for both sides together on a desktop.
 
 ## Protocol
 
@@ -62,7 +62,7 @@ HS1 = keyid(pk_A) || ctr || pk_e || ct1 || mac1 --->  check mac1; check ctr is n
 check mac2                         <-------------    HS2 = ct2 || ct3 || confirm || mac2
 ss2 <- Decaps(ct2, sk_e); ss3 <- Decaps(ct3, sk_A); erase sk_e
 
-g1 || g2 = SHAKE256("pqm-v2-gate" || X25519(sk_A, pk_B) || pk_A || pk_B, 64)
+g1 || g2 || g3 || g4 = SHAKE256("pqm-v2-gate" || X25519(sk_A, pk_B) || pk_A || pk_B, 128)
 mac1     = BLAKE2b-128(key g1, HS1 without mac1)
 mac2     = BLAKE2b-128(key g2, SHA3-256(HS1) || HS2 without mac2)
 th       = SHA3-256("pqm-v2-th" || pk_A || pk_B || SHA3-256(HS1) || ct2 || ct3)
@@ -79,6 +79,16 @@ confirm  = Poly1305 tag of XChaCha20-Poly1305(k_b2a, nonce = 2^64-1, ad = th, ""
 | Transcript binding | both identities and every ciphertext feed the key schedule |
 
 **On the air (`src/pqm_link.c`):** strangers get no answer. `mac1` and `mac2` can only be made by the two contacts, and are checked before any KEM work. Because they are Diffie-Hellman MACs and not signatures, either contact could have made them, so they don't prove to others who called. The counter stops recorded calls from being replayed, even after a reboot. An incoming handshake never touches a working session. It is staged, and replaces the old session only after the caller proves itself with one valid message, which the caller sends automatically. Every data packet carries a 4-byte keyed BLAKE2b tag (keys `f_*`) over its header and chunk, so forged packets are dropped before reassembly.
+
+**Packet loss:** only the lost pieces are sent again. If an answer is late or incomplete, the caller sends one small request (SYNC) that lists what it's missing. The callee resends those pieces, or replies (NEED) with the pieces it is missing itself. Both requests carry a MAC (keys `g3` and `g4`) and a number that only goes up, so strangers and recordings get no answer. Simulated with the real code, random loss, 1,000 runs each:
+
+| Frames lost | Handshake completes | Average frames sent |
+|---|---|---|
+| 0% | 100% | 26 |
+| 5% | 100% | 29 |
+| 10% | 100% | 32 |
+| 20% | 99.4% | 38 |
+| 30% | 86.8% | 46 |
 
 **Security profile:** ML-KEM-768 is NIST Level 3, combined with X25519. This is not a CNSA 2.0 profile, which calls for ML-KEM-1024. X-Wing is fixed to ML-KEM-768, so a Level 5 variant would need a different KEM construction.
 

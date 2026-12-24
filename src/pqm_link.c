@@ -68,11 +68,103 @@ int pqm_link_call(pqm_link *l, uint64_t min_ctr) {
     return rc;
   }
   l->calling = 1;
+  l->my_seq = l->need_seen = 0;
   return send_hs(l, PQM_T_HS1, l->hs1, sizeof l->hs1);
 }
 
+/* ---- requests for lost pieces ----
+ * SYNC, caller to callee:  header | seq | ctr[8] | HS2 id[4] | missing HS2 pieces[4] | mac[16]
+ * NEED, callee to caller:  header | seq | missing HS1 pieces[4] | mac[16]
+ * The header's msg_id is the id of the HS1 in question. */
+#define HS1_ALL ((1u << ((PQM_HS1_BYTES + PQM_CHUNK - 1) / PQM_CHUNK)) - 1)
+#define HS2_ALL ((1u << ((PQM_HS2_BYTES + PQM_CHUNK - 1) / PQM_CHUNK)) - 1)
+#define SYNC_LEN (PQM_FRAME_HDR + 17 + PQM_MAC_BYTES)
+#define NEED_LEN (PQM_FRAME_HDR + 5 + PQM_MAC_BYTES)
+
+static void wr32(uint8_t *p, uint32_t v) {
+  for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i));
+}
+static uint32_t rd32(const uint8_t *p) {
+  return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+static int bits(uint32_t v) {
+  int n = 0;
+  for (; v; v &= v - 1) n++;
+  return n;
+}
+
+static void send_request(pqm_link *l, uint8_t type, uint32_t id, uint8_t *f, size_t len,
+                         const uint8_t key[32]) {
+  f[0] = 'Q';
+  f[1] = (uint8_t)((PQM_VERSION << 4) | type);
+  wr32(f + 2, id);
+  f[6] = 0;
+  f[7] = 1;
+  pqm_mac16(f + len - PQM_MAC_BYTES, key, f, len - PQM_MAC_BYTES);
+  l->emit(f, len, l->ctx);
+}
+
+static const pqm_reasm_slot *partial_hs2(const pqm_link *l) {
+  const pqm_reasm_slot *best = NULL;
+  for (int i = 0; i < PQM_REASM_SLOTS; i++) {
+    const pqm_reasm_slot *s = &l->hs.slot[i];
+    if (s->used && s->type == PQM_T_HS2 && (!best || bits(s->have) > bits(best->have))) best = s;
+  }
+  return best;
+}
+
+int pqm_link_answer_started(const pqm_link *l) { return l->calling && partial_hs2(l) != NULL; }
+
 int pqm_link_recall(pqm_link *l) {
-  return l->calling ? send_hs(l, PQM_T_HS1, l->hs1, sizeof l->hs1) : PQM_ERR_STATE;
+  if (!l->calling || l->my_seq == 255) return PQM_ERR_STATE;
+  uint8_t f[SYNC_LEN];
+  const pqm_reasm_slot *s = partial_hs2(l);
+  f[8] = ++l->my_seq;
+  memcpy(f + 9, l->hs1 + PQM_KEYID_BYTES, 8);
+  wr32(f + 17, s ? s->msg_id : 0);
+  wr32(f + 21, s ? HS2_ALL & ~s->have : HS2_ALL);
+  send_request(l, PQM_T_SYNC, hs_id(PQM_T_HS1, l->hs1, sizeof l->hs1), f, sizeof f, l->gate.sync_out);
+  return 1;
+}
+
+static pqm_event on_sync(pqm_link *l, const uint8_t *f, size_t len) {
+  if (len != SYNC_LEN || f[6] != 0 || f[7] != 1 || !l->have_peer) return PQM_EV_NONE;
+  if (!pqm_mac16_ok(f + len - PQM_MAC_BYTES, l->gate.sync_in, f, len - PQM_MAC_BYTES))
+    return PQM_EV_BAD_HANDSHAKE;
+  uint32_t id = rd32(f + 2);
+  uint8_t seq = f[8];
+  uint64_t ctr = (uint64_t)rd32(f + 9) | (uint64_t)rd32(f + 13) << 32;
+  if (ctr < l->sync_ctr || (ctr == l->sync_ctr && seq <= l->sync_seq)) return PQM_EV_NONE;
+  if (l->calling && memcmp(l->my_kid, l->peer_kid, PQM_KEYID_BYTES) < 0) return PQM_EV_NONE;
+  l->sync_ctr = ctr;
+  l->sync_seq = seq;
+
+  if (l->has_staged && id == l->staged_id) { /* we have all of HS1; fill in HS2 */
+    uint32_t hs2_id = hs_id(PQM_T_HS2, l->hs2, sizeof l->hs2);
+    uint32_t which = rd32(f + 17) == hs2_id ? rd32(f + 21) & HS2_ALL : HS2_ALL;
+    if (!which || l->resent + bits(which) > PQM_MAX_RESEND * bits(HS2_ALL)) return PQM_EV_NONE;
+    l->resent += pqm_fragment_some(PQM_T_HS2, hs2_id, l->hs2, sizeof l->hs2, which, l->emit, l->ctx);
+    return PQM_EV_FILLING_IN;
+  }
+  if (ctr <= l->rx_high) return PQM_EV_NONE; /* a call we already dealt with */
+  uint8_t r[NEED_LEN];
+  r[8] = seq;
+  wr32(r + 9, pqm_reasm_missing(&l->hs, id) & HS1_ALL);
+  send_request(l, PQM_T_NEED, id, r, sizeof r, l->gate.need_out);
+  return PQM_EV_NONE;
+}
+
+static pqm_event on_need(pqm_link *l, const uint8_t *f, size_t len) {
+  if (len != NEED_LEN || !l->calling) return PQM_EV_NONE;
+  if (!pqm_mac16_ok(f + len - PQM_MAC_BYTES, l->gate.need_in, f, len - PQM_MAC_BYTES))
+    return PQM_EV_BAD_HANDSHAKE;
+  uint32_t id = hs_id(PQM_T_HS1, l->hs1, sizeof l->hs1);
+  if (rd32(f + 2) != id || f[8] != l->my_seq || f[8] == l->need_seen) return PQM_EV_NONE;
+  l->need_seen = f[8];
+  uint32_t which = rd32(f + 9) & HS1_ALL;
+  if (!which) return PQM_EV_NONE;
+  pqm_fragment_some(PQM_T_HS1, id, l->hs1, sizeof l->hs1, which, l->emit, l->ctx);
+  return PQM_EV_FILLING_IN;
 }
 
 void pqm_link_hangup(pqm_link *l) {
@@ -113,8 +205,8 @@ static pqm_event on_hs1(pqm_link *l, const uint8_t *m) {
   uint8_t h1[32];
   sha3(m, PQM_HS1_BYTES, h1, 32);
   if (l->has_staged && !memcmp(l->staged_h1, h1, 32)) {
-    if (l->resends >= PQM_MAX_RESEND) return PQM_EV_NONE;
-    l->resends++;
+    if (l->resent + bits(HS2_ALL) > PQM_MAX_RESEND * bits(HS2_ALL)) return PQM_EV_NONE;
+    l->resent += bits(HS2_ALL);
     send_hs(l, PQM_T_HS2, l->hs2, sizeof l->hs2);
     return PQM_EV_CALL_REPEATED;
   }
@@ -132,7 +224,8 @@ static pqm_event on_hs1(pqm_link *l, const uint8_t *m) {
   }
   memcpy(l->staged_h1, h1, 32);
   l->has_staged = 1;
-  l->resends = 0;
+  l->staged_id = hs_id(PQM_T_HS1, m, PQM_HS1_BYTES);
+  l->resent = 0;
   send_hs(l, PQM_T_HS2, l->hs2, sizeof l->hs2);
   return PQM_EV_CALL_ANSWERED;
 }
@@ -209,6 +302,8 @@ pqm_event pqm_link_feed(pqm_link *l, const uint8_t *f, size_t len, const uint8_t
     case PQM_T_HS1: want = PQM_HS1_BYTES; break;
     case PQM_T_HS2: want = PQM_HS2_BYTES; break;
     case PQM_T_ANNOUNCE: want = XWING_PK_BYTES; break;
+    case PQM_T_SYNC: return on_sync(l, f, len);
+    case PQM_T_NEED: return on_need(l, f, len);
     default: return PQM_EV_NONE;
   }
   if (f[7] != (want + PQM_CHUNK - 1) / PQM_CHUNK) return PQM_EV_NONE;

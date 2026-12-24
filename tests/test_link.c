@@ -137,6 +137,32 @@ int main(void) {
   pqm_link_send(&b, (const uint8_t *)"x", 1); pump();
   check(pqm_link_secure(&b) && talk(), "callee nudges the caller and recovers");
 
+  printf("Lost pieces are resent on their own\n");
+  reset(); pqm_link_call(&a, 0); saved = to_b; to_b.n = 0;
+  for (int i = 0; i < saved.n; i++) if (i != 3 && i != 9) feed(&b, &saved.f[i]);
+  check(to_a.n == 0, "incomplete HS1 gets no answer by itself");
+  pqm_link_recall(&a); check(to_b.n == 1, "caller asks with one frame");
+  junk = to_b; feed_all(&b, &junk); to_b.n = 0; check(to_a.n == 1, "callee names the gaps with one frame");
+  saved = to_a; to_a.n = 0; feed_all(&a, &saved); check(to_b.n == 2, "caller resends only the 2 lost pieces");
+  feed_all(&a, &saved); check(to_b.n == 2, "a repeated NEED is ignored");
+  feed_all(&b, &junk); check(to_a.n == 0, "a repeated SYNC is ignored");
+  { static queue t; t = to_b; to_b.n = 0; feed_all(&b, &t); }
+  check(to_a.n == 12, "HS1 now complete: HS2 sent");
+  saved = to_a; to_a.n = 0;
+  for (int i = 0; i < saved.n; i++) if (i % 3) feed(&a, &saved.f[i]);
+  check(pqm_link_answer_started(&a), "caller knows an answer is partly here");
+  pqm_link_recall(&a); junk = to_b; to_b.n = 0; feed_all(&b, &junk);
+  check(to_a.n == 4, "callee resends only the 4 lost pieces");
+  pump(); check(talk(), "session works");
+  feed_all(&b, &junk); check(to_a.n == 0, "recorded SYNC is ignored after the call");
+  { frame z = junk.f[0]; z.b[8] = 200; reset(); feed(&b, &z);
+    check(to_a.n == 0 && bad_hs == 1, "forged SYNC gets no answer"); }
+  reset(); pqm_link_call(&a, 0); to_b.n = 0; pqm_link_recall(&a); pump();
+  check(talk(), "recovers when every piece of HS1 was lost");
+  reset(); pqm_link_call(&a, 0); { static queue t; t = to_b; to_b.n = 0; feed_all(&b, &t); }
+  to_a.n = 0; int total = 0;
+  for (int i = 0; i < 100; i++) { pqm_link_recall(&a); static queue t; t = to_b; to_b.n = 0; feed_all(&b, &t); total += to_a.n; to_a.n = 0; }
+  check(total == 12 * PQM_MAX_RESEND, "100 requests in a row still hit the resend limit");
   printf("Finding 3: fragment poisoning\n");
   for (int k = 0; k < 13; k++) {
     reset(); pqm_link_call(&a, 0); saved = to_b; to_b.n = 0;

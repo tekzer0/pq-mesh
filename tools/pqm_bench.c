@@ -18,7 +18,7 @@ int main(void){
          PQM_HS1_BYTES,f1,PQM_HS2_BYTES,f2,bytes);
   /* Meshtastic presets: approximate LoRa bit rates */
   struct {const char*n; double bps;} p[]={{"ShortFast",10940},{"MediumFast",3520},{"LongFast",1070}};
-  for(int i=0;i<3;i++) printf("  ~%.0f s of airtime at %s (%.2f kbps), before mesh hops/retries\n",bytes*8/p[i].bps,p[i].n,p[i].bps/1000);
+  for(int i=0;i<3;i++) printf("  ~%.0f s at %s's raw bit rate (%.2f kbps), before Meshtastic overhead, hops and retries\n",bytes*8/p[i].bps,p[i].n,p[i].bps/1000);
   printf("per-message overhead after handshake: %d bytes\n",PQM_DATA_OVERHEAD);
   return 0;
 }

@@ -103,8 +103,8 @@ static uint64_t rd64(const uint8_t *p) {
 
 /* ------------------------------------------------------------------ gate */
 
-static void gate_keys(uint8_t k1[32], uint8_t k2[32], const uint8_t dh[32], const uint8_t *caller,
-                      const uint8_t *callee) {
+static void gate_keys(uint8_t *k1, uint8_t *k2, uint8_t *k3, uint8_t *k4, const uint8_t dh[32],
+                      const uint8_t *caller, const uint8_t *callee) {
   sha3_ctx_t c;
   shake256_init(&c);
   shake_update(&c, GATE_LABEL, sizeof GATE_LABEL - 1);
@@ -114,6 +114,8 @@ static void gate_keys(uint8_t k1[32], uint8_t k2[32], const uint8_t dh[32], cons
   shake_xof(&c);
   shake_out(&c, k1, 32);
   shake_out(&c, k2, 32);
+  shake_out(&c, k3, 32);
+  shake_out(&c, k4, 32);
   crypto_wipe(&c, sizeof c);
 }
 
@@ -123,8 +125,8 @@ int pqm_gate_init(pqm_gate *g, const pqm_identity *me, const uint8_t peer_pk[XWI
     crypto_wipe(dh, 32);
     return PQM_ERR_ARG;
   }
-  gate_keys(g->hs1_out, g->hs2_in, dh, me->pk, peer_pk);
-  gate_keys(g->hs1_in, g->hs2_out, dh, peer_pk, me->pk);
+  gate_keys(g->hs1_out, g->hs2_in, g->sync_out, g->need_in, dh, me->pk, peer_pk);
+  gate_keys(g->hs1_in, g->hs2_out, g->sync_in, g->need_out, dh, peer_pk, me->pk);
   crypto_wipe(dh, 32);
   return PQM_OK;
 }
@@ -136,6 +138,17 @@ static void hs_mac(uint8_t mac[PQM_MAC_BYTES], const uint8_t key[32], const uint
   if (h1) crypto_blake2b_update(&c, h1, 32);
   crypto_blake2b_update(&c, msg, len);
   crypto_blake2b_final(&c, mac);
+}
+
+void pqm_mac16(uint8_t mac[PQM_MAC_BYTES], const uint8_t key[32], const uint8_t *msg, size_t len) {
+  hs_mac(mac, key, NULL, msg, len);
+}
+
+int pqm_mac16_ok(const uint8_t mac[PQM_MAC_BYTES], const uint8_t key[32], const uint8_t *msg,
+                 size_t len) {
+  uint8_t m[PQM_MAC_BYTES];
+  hs_mac(m, key, NULL, msg, len);
+  return crypto_verify16(m, mac) == 0;
 }
 
 /* ------------------------------------------------------------------ handshake */
@@ -287,10 +300,18 @@ void pqm_session_wipe(pqm_session *s) { crypto_wipe(s, sizeof *s); }
 
 int pqm_fragment(uint8_t type, uint32_t msg_id, const uint8_t *msg, size_t len,
                  pqm_emit_fn emit, void *ctx) {
+  return pqm_fragment_some(type, msg_id, msg, len, 0xFFFFFFFFu, emit, ctx);
+}
+
+int pqm_fragment_some(uint8_t type, uint32_t msg_id, const uint8_t *msg, size_t len,
+                      uint32_t which, pqm_emit_fn emit, void *ctx) {
   if (len == 0 || len > PQM_MAX_MSG) return PQM_ERR_ARG;
   size_t count = (len + PQM_CHUNK - 1) / PQM_CHUNK;
   uint8_t frame[PQM_MTU];
+  int sent = 0;
   for (size_t i = 0; i < count; i++) {
+    if (!((which >> i) & 1)) continue;
+    sent++;
     size_t off = i * PQM_CHUNK, n = len - off < PQM_CHUNK ? len - off : PQM_CHUNK;
     frame[0] = 'Q';
     frame[1] = (uint8_t)((PQM_VERSION << 4) | (type & 15));
@@ -303,7 +324,7 @@ int pqm_fragment(uint8_t type, uint32_t msg_id, const uint8_t *msg, size_t len,
     memcpy(frame + PQM_FRAME_HDR, msg + off, n);
     emit(frame, PQM_FRAME_HDR + n, ctx);
   }
-  return (int)count;
+  return sent;
 }
 
 /* Fragments held, or 0 once a slot has gone quiet, so abandoned messages don't hog space. */

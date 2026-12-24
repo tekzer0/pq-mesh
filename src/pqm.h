@@ -15,9 +15,10 @@
  *   check mac2                         <-------------   HS2 = ct2 || ct3 || confirm || mac2
  *   ss2 <- Decaps(ct2, sk_e); ss3 <- Decaps(ct3, sk_A); delete sk_e
  *
- *   gate: g1 || g2 = SHAKE256("pqm-v2-gate" || X25519(sk_A, pk_B) || pk_A || pk_B)
+ *   gate: g1 || g2 || g3 || g4 = SHAKE256("pqm-v2-gate" || X25519(sk_A, pk_B) || pk_A || pk_B)
  *         mac1 = BLAKE2b-128(g1, HS1 without mac1)
  *         mac2 = BLAKE2b-128(g2, SHA3-256(HS1) || HS2 without mac2)
+ *         g3 and g4 authenticate requests for missing pieces (see pqm_link.c)
  *   th   = SHA3-256("pqm-v2-th" || pk_A || pk_B || SHA3-256(HS1) || ct2 || ct3)
  *   keys = SHAKE256("pqm-v2-keys" || ss1 || ss2 || ss3 || th) -> k_a2b || k_b2a
  *   (the same SHAKE256 stream continues with f_a2b || f_b2a, the frame-tag keys)
@@ -62,7 +63,11 @@ extern "C" {
 #define PQM_MAX_MSG (PQM_MAX_FRAGS * PQM_CHUNK)
 #define PQM_REASM_SLOTS 4
 
-enum { PQM_T_HS1 = 1, PQM_T_HS2 = 2, PQM_T_DATA = 3, PQM_T_ANNOUNCE = 4 /* public key broadcast */ };
+enum {
+  PQM_T_HS1 = 1, PQM_T_HS2 = 2, PQM_T_DATA = 3, PQM_T_ANNOUNCE = 4, /* public key broadcast */
+  PQM_T_SYNC = 5, /* caller: "where are we? I am missing these pieces of HS2" */
+  PQM_T_NEED = 6  /* callee: "I am missing these pieces of HS1" */
+};
 
 enum {
   PQM_OK = 0,
@@ -102,8 +107,8 @@ void pqm_fingerprint(char out[40], const uint8_t pk[XWING_PK_BYTES]);
 
 /* Per-contact keys for the handshake MACs. Compute once per contact (it is slow). */
 typedef struct {
-  uint8_t hs1_out[32], hs2_in[32]; /* calls we make */
-  uint8_t hs1_in[32], hs2_out[32]; /* calls we receive */
+  uint8_t hs1_out[32], hs2_in[32], sync_out[32], need_in[32]; /* calls we make */
+  uint8_t hs1_in[32], hs2_out[32], sync_in[32], need_out[32]; /* calls we receive */
 } pqm_gate;
 int pqm_gate_init(pqm_gate *g, const pqm_identity *me, const uint8_t peer_pk[XWING_PK_BYTES]);
 
@@ -149,6 +154,13 @@ typedef struct {
    are needed, <0 on a malformed frame. *msg stays valid until the next call. */
 int pqm_reasm_feed(pqm_reasm *r, const uint8_t *frame, size_t len, uint8_t *type,
                    uint32_t *msg_id, const uint8_t **msg, size_t *msg_len);
+/* Send only the fragments whose bit is set in `which`. */
+int pqm_fragment_some(uint8_t type, uint32_t msg_id, const uint8_t *msg, size_t len,
+                      uint32_t which, pqm_emit_fn emit, void *ctx);
+/* Keyed BLAKE2b-128, for the link layer's requests. */
+void pqm_mac16(uint8_t mac[PQM_MAC_BYTES], const uint8_t key[32], const uint8_t *msg, size_t len);
+int pqm_mac16_ok(const uint8_t mac[PQM_MAC_BYTES], const uint8_t key[32], const uint8_t *msg,
+                 size_t len);
 /* Data frames: 'Q' | type | msg_id[4] | idx | count | tag[4] | chunk.
    msg_id is the low half of the message counter; the tag is keyed BLAKE2b over the
    header and the chunk. Forged or already-received frames never reach the buffer. */

@@ -39,7 +39,7 @@ T_HS1, T_HS2, T_DATA, T_ANNOUNCE = 1, 2, 3, 4
 MAX_TEXT = 32 * 188 - 24
 OK = 0
 (EV_NONE, EV_ANNOUNCE, EV_CALL_ANSWERED, EV_CALL_REPEATED, EV_UP_CALLER, EV_UP_CALLEE, EV_MESSAGE,
- EV_UNKNOWN_CALLER, EV_BAD_HANDSHAKE, EV_BAD_DATA) = range(10)
+ EV_UNKNOWN_CALLER, EV_BAD_HANDSHAKE, EV_BAD_DATA, EV_FILLING_IN) = range(11)
 PROTOCOL = 2
 PRIVATE_APP = 256
 ACK = b"\x06"  # one byte, sent back for every message received
@@ -69,7 +69,7 @@ def load_lib(path=None):
         "pqm_link_init": ([P, P, lib.EMIT, lib.SAVE, C.c_uint64, P], None), "pqm_link_set_peer": ([P, P, C.c_uint64], C.c_int),
         "pqm_link_secure": ([P], C.c_int), "pqm_link_calling": ([P], C.c_int),
         "pqm_link_announce": ([P], C.c_int), "pqm_link_call": ([P, C.c_uint64], C.c_int),
-        "pqm_link_recall": ([P], C.c_int), "pqm_link_hangup": ([P], None),
+        "pqm_link_recall": ([P], C.c_int), "pqm_link_answer_started": ([P], C.c_int), "pqm_link_hangup": ([P], None),
         "pqm_link_send": ([P, P, S], C.c_int),
         "pqm_link_feed": ([P, P, S, C.POINTER(P), C.POINTER(S)], C.c_int),
     }
@@ -101,6 +101,8 @@ class PqmNode:
         self.set_peer(bytes.fromhex(peer) if peer else None)
         self.hs1_sent = 0.0
         self.hs1_tries = 0
+        self.last_rx = 0.0
+        self.reproof_at = None
         self.jitter = 0.0
 
     def _on_emit(self, p, n, ctx):
@@ -173,15 +175,26 @@ class PqmNode:
                 return self.say("No secure session yet. Use /connect first (your message was not sent).")
             self.stats["msgs_out"] += 1
 
-    def tick(self, timeout=30.0):
-        """Call periodically: retries an unanswered handshake."""
+    MAX_TRIES = 12
+
+    def tick(self, timeout=30.0, quiet=None):
+        """Call periodically. Asks for lost pieces when nothing arrived for `timeout` seconds, or
+        sooner (`quiet` seconds) if the answer has started but stopped short."""
         with self.lock:
-            if not self.waiting_hs2 or time.time() - self.hs1_sent <= timeout * (1 + self.jitter / 2):
+            now = time.time()
+            if self.reproof_at and now >= self.reproof_at:  # in case our first proof was lost
+                self.reproof_at = None
+                self.L.pqm_link_send(self.link, None, 0)
+            if not self.waiting_hs2:
                 return
-            if self.hs1_tries < 3:
+            quiet = timeout / 4 if quiet is None else quiet
+            stalled = self.L.pqm_link_answer_started(self.link) and now - max(self.last_rx, self.hs1_sent) > quiet
+            if not stalled and now - self.hs1_sent <= timeout * (1 + self.jitter / 2):
+                return
+            if self.hs1_tries < self.MAX_TRIES:
                 self.hs1_tries += 1
                 self._arm()
-                self.say(f"No answer yet, resending handshake (try {self.hs1_tries}/3)...")
+                self.say(f"Answer incomplete, asking for what is missing (try {self.hs1_tries}/{self.MAX_TRIES})...")
                 self.L.pqm_link_recall(self.link)
             else:
                 self.L.pqm_link_hangup(self.link)
@@ -191,6 +204,7 @@ class PqmNode:
     def on_frame(self, frame, rssi=None, snr=None):
         with self.lock:
             self.stats["rx_frames"] += 1
+            self.last_rx = time.time()
             p, n = C.c_void_p(), C.c_size_t()
             ev = self.L.pqm_link_feed(self.link, frame, len(frame), C.byref(p), C.byref(n))
             data = C.string_at(p, n.value) if p.value and n.value else b""
@@ -201,6 +215,7 @@ class PqmNode:
             elif ev == EV_CALL_ANSWERED:
                 self.say("Incoming handshake answered. Waiting for the caller to prove its identity.")
             elif ev == EV_UP_CALLER:
+                self.reproof_at = time.time() + 20
                 self.say(f"Post-quantum session up {time.time() - self.hs1_sent:.1f} s after calling. "
                          "Peer proved its identity; messages are now end-to-end encrypted.")
             elif ev == EV_UP_CALLEE:

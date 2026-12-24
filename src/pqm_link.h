@@ -11,6 +11,9 @@
  *  - Every call carries a counter that only goes up. Recorded calls are ignored, even
  *    after a reboot, because both counters are saved before they are used.
  *  - The same HS1 always gets the same HS2, at most PQM_MAX_RESEND more times.
+ *  - Lost pieces are resent on their own. The caller asks (SYNC) and the callee either
+ *    resends what the caller lacks or says what it lacks (NEED). Both requests carry a
+ *    MAC and a number that only goes up, so strangers and recordings get no answer.
  *  - A junk HS2 is ignored; the caller keeps waiting for the real one.
  *  - If both sides call at once, the lower key id wins and the other side answers.
  *  - Handshake msg_ids are a hash of the message, so a poisoned reassembly is thrown
@@ -45,6 +48,7 @@ typedef enum {
   PQM_EV_UNKNOWN_CALLER, /* handshake from a key we don't trust */
   PQM_EV_BAD_HANDSHAKE,  /* forged or corrupted handshake ignored */
   PQM_EV_BAD_DATA,       /* data frame that matches no session ignored */
+  PQM_EV_FILLING_IN,     /* sent only the pieces the peer said it was missing */
 } pqm_event;
 
 /* Store both counters so they survive power loss, before returning. Nonzero = failed, and
@@ -62,8 +66,14 @@ typedef struct {
   uint8_t hs1[PQM_HS1_BYTES];
   uint8_t done_hs2[32]; /* hash of the HS2 that completed our last call */
   int has_done;
-  int has_staged, resends;
+  int has_staged;
+  int resent; /* HS2 frames sent again for this call; limited by PQM_MAX_RESEND */
+  uint8_t my_seq;          /* requests made during our current call */
+  uint8_t need_seen;       /* last of them answered with NEED */
+  uint64_t sync_ctr;       /* newest request heard: call counter and number */
+  uint8_t sync_seq;
   uint8_t staged_h1[32];
+  uint32_t staged_id;
   pqm_session staged; /* answered, but the caller has not proven itself yet */
   uint8_t hs2[PQM_HS2_BYTES];
   pqm_gate gate;
@@ -87,7 +97,8 @@ int pqm_link_announce(pqm_link *l);
 /* Start a handshake; a live session keeps working meanwhile. If you have a clock, pass Unix
    seconds as min_ctr: it recovers from a restored backup. Otherwise pass 0. */
 int pqm_link_call(pqm_link *l, uint64_t min_ctr);
-int pqm_link_recall(pqm_link *l); /* no answer yet: send the same HS1 again */
+int pqm_link_recall(pqm_link *l); /* answer missing or incomplete: ask for just what was lost */
+int pqm_link_answer_started(const pqm_link *l); /* some, but not all, of HS2 has arrived */
 void pqm_link_hangup(pqm_link *l); /* stop waiting for an answer */
 /* PQM_ERR_STATE: no session. If a caller is still unproven, HS2 is sent again as a nudge. */
 int pqm_link_send(pqm_link *l, const uint8_t *pt, size_t len);

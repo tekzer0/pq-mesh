@@ -12,7 +12,7 @@ pq-mesh adds a post-quantum layer that fits through radio packets of about 200 b
 - **Small messages after setup:** 24 bytes of overhead per message (XChaCha20-Poly1305) plus a 4-byte tag per packet, with a 64-message replay window.
 - **Plain C11 with no heap allocation,** so it can run on microcontrollers.
 
-> **Status: experimental, unaudited.** This project defines **no new cryptographic primitives**. It combines standardized, independently audited building blocks. The handshake composition is mine and has not been reviewed by a third party yet. Do not trust it with your life until it has been.
+> **Status: experimental, with an outside security review.** A security specialist went through the protocol and all of the original core code (2026-12-22), by hand and with his own AI security tools, and found the cryptography sound. The critical and high-severity problems he found around it have been addressed. Code added since then, including those fixes, hasn't been reviewed yet, and there has been no formal audit. This project defines **no new cryptographic primitives**; it combines established, open-source building blocks. Do not trust it with your life.
 
 ## Proof it works
 
@@ -129,7 +129,7 @@ All 52 messages were confirmed and shown exactly once. The airtime is calculated
 - The caller's 8-byte key ID is visible in HS1, so an observer can link handshakes to a caller. Encrypting it is on the roadmap.
 - There's no automatic rekeying yet. A session should be replaced well before 2^64 messages, which in practice means "periodically".
 - There's no side-channel hardening beyond what the underlying libraries provide (mlkem-native and Monocypher are constant time).
-- It hasn't had an independent review. **Reviews and attacks are welcome. Please open an issue.**
+- The outside review covered the first version. The fixes that followed it, selective resending, the firmware, the bridge and the Meshpoint plugin haven't been reviewed. **Reviews and attacks are welcome. Please open an issue.**
 
 ## Roadmap
 
@@ -138,12 +138,12 @@ All 52 messages were confirmed and shown exactly once. The airtime is calculated
 2. **Meshtastic bridge**, *working:* [`bridge/`](bridge) runs pq-mesh on Linux or Windows and carries its frames over any stock Meshtastic node on the `PRIVATE_APP` port, so they cross existing public meshes untouched. This is the path to running on the Librem 5 v2.
    There's also an early [Meshpoint plugin](meshpoint/pqmesh). It's waiting for plugin features Meshpoint doesn't have yet, and has only been tested against stand-ins for them.
 3. **Librem 5 v2 app (RISC-V, PureOS).** A phone client that pairs with a LoRa node, so that with the cellular kill switch **off** you can still message privately over the mesh, with no carrier, no cloud and no metadata at a provider.
-4. Over-the-air contact exchange, hidden caller ID, rekeying, and an external review.
+4. Over-the-air contact exchange, hidden caller ID, rekeying, and a review of everything added since the first one.
 
 ## Building
 
 ```
-make test       # native; first run fetches pinned, audited dependencies (scripts/fetch-deps.sh)
+make test       # native; first run fetches pinned, checksummed dependencies (scripts/fetch-deps.sh)
 make riscv64    # needs riscv64-linux-gnu-gcc and g++, plus qemu-riscv64-static
 make fuzz       # coverage-guided fuzzing of the packet parsers (needs clang)
 make lib        # shared library for the Meshtastic bridge (make dll for Windows)

@@ -1,0 +1,23 @@
+name = "pqmesh"
+version = "0.1.0"
+meshpoint_api = 1
+provides = ["routes", "service", "sidebar"]
+locked = false
+
+[deps]
+executables = []
+
+[frontend]
+scripts = ["frontend/pqmesh_panel.js"]
+styles = ["frontend/pqmesh_panel.css"]
+
+[sidebar]
+route = "pqmesh"
+label = "PQ Messages"
+category = "radio"
+icon = "plug"
+
+[meta]
+description = "Experimental, unaudited: post-quantum end-to-end encrypted messages between nodes over PRIVATE_APP (pq-mesh)"
+homepage = "https://github.com/tekzer0/pq-mesh"
+author = "tekzer0"

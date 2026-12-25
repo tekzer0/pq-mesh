@@ -1,0 +1,18 @@
+.pqm-body { display: grid; gap: 16px; max-width: 760px; }
+.pqm-card { background: var(--bg-secondary); border-radius: 8px; padding: 16px; }
+.pqm-card h3 { margin: 0 0 8px; }
+.pqm-warning, .pqm-note { color: var(--accent-amber); }
+.pqm-warning, .pqm-error { margin: 8px 0 16px; }
+.pqm-error { color: var(--accent-red); }
+.pqm-muted { color: var(--text-secondary); font-size: 0.9em; }
+.pqm-code { font-family: monospace; font-size: 1.15em; overflow-wrap: anywhere; user-select: all; }
+.pqm-card pre { overflow-x: auto; }
+.pqm-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }
+.pqm-row input { flex: 1 1 180px; min-width: 0; padding: 8px; color: var(--text-primary); background: var(--bg-primary); border: 1px solid var(--text-muted); border-radius: 6px; }
+.pqm-check { display: flex; gap: 8px; align-items: flex-start; margin: 12px 0; }
+.pqm-contact { padding: 8px 0; border-bottom: 1px solid var(--bg-primary); }
+.pqm-contact .terminal-button { margin-left: auto; }
+.pqm-unread { color: var(--accent-green); }
+.pqm-log { max-height: 340px; overflow-y: auto; display: grid; gap: 8px; margin: 12px 0; }
+.pqm-msg { justify-self: start; max-width: 85%; padding: 8px 12px; border-radius: 8px; background: var(--bg-primary); overflow-wrap: anywhere; }
+.pqm-msg--mine { justify-self: end; }

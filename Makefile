@@ -48,6 +48,11 @@ lib: third_party/.ok
 	@mkdir -p build/lib
 	$(CC) $(PQM_FLAGS) -O2 -fPIC -shared -o build/lib/libpqm.so $(CORESRC) src/pqm_random_posix.c
 
+# For programs that look for the library in the system, such as the Meshpoint plugin.
+PREFIX ?= /usr/local
+install-lib:
+	install -D -m 755 build/lib/libpqm.so $(DESTDIR)$(PREFIX)/lib/libpqm.so
+
 # Windows DLL, cross-compiled with MinGW-w64.
 dll: third_party/.ok
 	@mkdir -p build/lib
@@ -60,4 +65,8 @@ fuzz: third_party/.ok
 	clang $(PQM_FLAGS) -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined -o build/fuzz/fuzz_frames tests/fuzz_frames.c $(LIBSRC)
 	build/fuzz/fuzz_frames -max_len=8000 -max_total_time=$(FUZZ_TIME)
 
-.PHONY: fuzz all test riscv64 clean distclean lib dll
+# The plugin folder carries its own copy of the bridge's node code.
+plugin:
+	cp bridge/pqm_bridge.py meshpoint/pqmesh/backend/pqm_node.py
+
+.PHONY: install-lib plugin fuzz all test riscv64 clean distclean lib dll

@@ -86,15 +86,16 @@ class PqmNode:
     All protocol decisions live in src/pqm_link.c, shared with the ESP32 firmware."""
 
     def __init__(self, lib, state, send_frame, say=print, save=lambda: None, gap=2.0, idle=lambda: True,
-                 clock=time.time):
+                 clock=time.time, event=lambda kind, **info: None):
         """`state` is a dict: seed (hex), peer (hex or None), tx_ctr, rx_high {key id: counter}.
         `save` must write it to disk before returning, and raise if it can't.
         `gap` is the time one full frame takes; all waiting times follow from it.
-        `idle()` says whether everything given to `send_frame` has gone out."""
+        `idle()` says whether everything given to `send_frame` has gone out.
+        `event(kind, ...)` tells a program what `say` tells a person."""
         self.L, self.state, self.send_frame, self.say, self.save = lib, state, send_frame, say, save
         self.stats = dict(tx_frames=0, rx_frames=0, msgs_out=0, msgs_in=0, bad_handshakes=0, bad_data=0)
         self.lock = threading.RLock()
-        self.gap, self.idle, self.clock = gap, idle, clock
+        self.gap, self.idle, self.clock, self.event = gap, idle, clock, event
         self.out = []  # messages not confirmed yet, oldest first
         self.acks, self.seen = [], []
         self.quiet = self.staged_at = self.called_at = 0.0  # quiet: when the channel last did something
@@ -192,6 +193,7 @@ class PqmNode:
             mid = hashlib.blake2b(ts + secrets.token_bytes(8) + pt, digest_size=4).digest()
             self.out.append(dict(id=mid, data=bytes([M_TEXT]) + mid + ts + pt, tries=0, renewed=False, wait_up=False))
             self.stats["msgs_out"] += 1
+            return mid.hex()
 
     def _fail(self, why):
         if self.out:
@@ -199,7 +201,9 @@ class PqmNode:
                      "Nothing was sent unencrypted.")
         else:
             self.say(f"Failed: {why}.")
+        ids = [o["id"].hex() for o in self.out]
         self.out.clear()
+        self.event("failed", why=why, ids=ids)
 
     MAX_CALLS = 12
 
@@ -263,6 +267,7 @@ class PqmNode:
 
     def _session_up(self):
         self.tries, self.staged_at = 0, 0.0
+        self.event("up")
         for o in self.out:
             o["wait_up"], o["tries"] = False, 0
 
@@ -272,6 +277,7 @@ class PqmNode:
                 if o["id"] == data[1:]:
                     self.out.remove(o)
                     self.say("(delivered)")
+                    self.event("delivered", id=data[1:].hex())
                     break
         elif data[0] == M_TEXT and len(data) >= 9:
             mid = data[1:5]
@@ -281,6 +287,8 @@ class PqmNode:
                 self.seen = (self.seen + [mid])[-32:]
                 self.stats["msgs_in"] += 1
                 self.say(f"peer: {data[9:].decode(errors='replace')}{sig}")
+                self.event("text", id=mid.hex(), sent=struct.unpack("<I", data[5:9])[0],
+                           text=data[9:].decode(errors="replace"))
         else:
             self.say("(a message in a format this version doesn't know; update the bridge on both sides)")
 
@@ -294,6 +302,7 @@ class PqmNode:
             data = C.string_at(p, n.value) if p.value and n.value else b""
             if ev == EV_ANNOUNCE:
                 self.heard_pk = data
+                self.event("heard", pk=data)
                 self.say(f"Heard a node announcing. Safety number: {self.fp(data)}\n"
                          "Compare it with the other side's /id. If it matches, type /trust.")
             elif ev == EV_CALL_ANSWERED:

@@ -136,6 +136,7 @@ All 52 messages were confirmed and shown exactly once. The airtime is calculated
 1. **ESP32-C6 firmware (RISC-V)**, *working:* [`firmware/unit-c6l`](firmware/unit-c6l) runs the whole stack on M5Stack Unit C6L nodes (ESP32-C6 + SX1262). Tested between two real nodes on 2026-12-23, including with no computer attached. The full handshake takes about 5 seconds over the air. So far this is short-range testing only; range and multi-hop tests come next.
    **MeshCore companion**, *working on the Unit C6L and Heltec V4 TFT:* [`firmware/meshcore`](firmware/meshcore) puts pq-mesh inside MeshCore's own firmware, so paired radios exchange post-quantum encrypted texts from the normal phone app. Direct range only.
 2. **Meshtastic bridge**, *working:* [`bridge/`](bridge) runs pq-mesh on Linux or Windows and carries its frames over any stock Meshtastic node on the `PRIVATE_APP` port, so they cross existing public meshes untouched. This is the path to running on the Librem 5 v2.
+   There's also an early [Meshpoint plugin](meshpoint/pqmesh). It's waiting for plugin features Meshpoint doesn't have yet, and has only been tested against stand-ins for them.
 3. **Librem 5 v2 app (RISC-V, PureOS).** A phone client that pairs with a LoRa node, so that with the cellular kill switch **off** you can still message privately over the mesh, with no carrier, no cloud and no metadata at a provider.
 4. Over-the-air contact exchange, hidden caller ID, rekeying, and an external review.
 

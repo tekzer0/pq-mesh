@@ -2,9 +2,10 @@
 """Load the plugin with Meshpoint's real plugin runtime and login checks (needs its checkout).
 
     make lib plugin && python3 tests/check_meshpoint_core.py /path/to/meshpoint [--serve PORT]
-The three things Meshpoint doesn't offer yet are added here by hand.
+Private storage and the restore marker are Meshpoint's own, in a temporary folder.
+Receiving and sending aren't in Meshpoint yet, so they are added here by hand.
 """
-import asyncio, shutil, sys, tempfile, threading, time
+import asyncio, os, shutil, sys, tempfile, threading, time
 from pathlib import Path
 from types import SimpleNamespace as NS
 ROOT = Path(__file__).resolve().parents[1]; CORE = Path(sys.argv[1]).resolve()
@@ -15,6 +16,7 @@ from src.api.audit import AuditLogWriter
 from src.api.audit.dependencies import init_audit
 from src.api.auth.dependencies import init_auth
 from src.api.auth.jwt_session import JwtSessionService
+import src.plugins.private_state as PS
 import src.plugins.runtime as R
 fails = 0
 def check(c, name):
@@ -32,14 +34,15 @@ class App:
 
 async def make(tmp, nid, patched=True):
     apps = tmp / "apps"; shutil.copytree(ROOT / "meshpoint/pqmesh", apps / "pqmesh")
-    (tmp / "private").mkdir()
+    PS.PRIVATE_ROOT, PS.ROOT_UID = tmp / "private", os.geteuid()
+    if patched: PS.provision(os.geteuid(), os.getegid())
     cfg = NS(plugins={"pqmesh": {"enabled": True, "library": str(ROOT / "build/lib/libpqm.so")}},
              radio=NS(region="US", spreading_factor=7, bandwidth_khz=250.0, coding_rate="4/5", preamble_length=16))
     rt = R.PluginRuntime(apps, cfg); rt.discover(); app = FastAPI()
     plain = R.Registration.__init__
     if patched:
         def init(self, *a):
-            plain(self, *a); self.private_state_dir, self.restore_generation = tmp / "private", "g1"
+            plain(self, *a)
             self.add_payload_handler = lambda port, prefix, h: points.__setitem__(nid, h)
         R.Registration.__init__ = init
     try: rt.mount(app)
@@ -68,7 +71,7 @@ async def main():
     check([(await V.request(m, "/api/pqmesh" + p, json={})).status_code for m, p in paths] == [403] * 8, "read-only users get nothing, reads included")
     check([(await N.request(m, "/api/pqmesh" + p, json={})).status_code for m, p in paths] == [401] * 8, "no login, no access")
     u = "/api/pqmesh"
-    check((await O.get(u + "/status")).json()["state"] == "unsupported", "today's Meshpoint: loads and explains what is missing")
+    check((await O.get(u + "/status")).json()["state"] == "unsupported", "without storage, receiving and sending: loads and explains what is missing")
     check((await A.post(u + "/identity", json={"acknowledge": False})).status_code == 422, "needs the operator's confirmation")
     ca = (await A.post(u + "/identity", json={"acknowledge": True})).json()["code"]; cb = (await Bc.post(u + "/identity", json={"acknowledge": True})).json()["code"]
     check((await A.post(u + "/identity", json={"acknowledge": True})).status_code == 409, "an identity isn't replaced by accident")

@@ -2,7 +2,7 @@
 
 Post-quantum end-to-end encrypted messages between nodes, on their own admin-only dashboard page. **Experimental, and not independently audited.**
 
-**It doesn't run on a released Meshpoint yet.** It needs plugin features that are still being designed in [KMX415/meshpoint#222](https://github.com/KMX415/meshpoint/issues/222): private storage, restore detection, and receiving and sending `PRIVATE_APP` packets. On a Meshpoint without them, it loads, says what is missing, and never uses the radio. It has only been tested against stand-ins for those features, not over the air from a Meshpoint.
+**It can't send or receive on any Meshpoint yet.** It's built on plugin features agreed in [KMX415/meshpoint#222](https://github.com/KMX415/meshpoint/issues/222). Private storage and restore detection are now in Meshpoint's `feat/v0.8.1` branch, and the plugin passes its checks against that code. Receiving and sending `PRIVATE_APP` packets are still to come, so those have only been tested against stand-ins, never over the air from a Meshpoint. On a Meshpoint without all of them, it loads, says what is missing, and never uses the radio.
 
 ## What it does
 
@@ -35,4 +35,5 @@ Under `plugins.pqmesh`: `enabled`, `channel` (index, default 0), `hop_limit`, an
 make lib plugin
 python3 tests/test_meshpoint_plugin.py                      # simulated radio, no Meshpoint needed
 python3 tests/check_meshpoint_core.py /path/to/meshpoint    # Meshpoint's own plugin runtime and login checks
+python3 tests/check_meshpoint_storage.py /path/to/meshpoint # Meshpoint's own private storage and restore detection
 ```

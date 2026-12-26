@@ -1,8 +1,9 @@
 """Everything this plugin needs from Meshpoint, in one place. SPDX-License-Identifier: MIT
 
-The names follow the interface discussed in KMX415/meshpoint#222. Meshpoint doesn't ship it
-yet, so if a name changes, this file is the only one to edit. On a Meshpoint without it the
-plugin loads, says what is missing, and never touches the radio.
+The names follow the interface discussed in KMX415/meshpoint#222. Meshpoint's feat/v0.8.1 has
+the first two; receiving and sending aren't there yet, so if a name changes, this file is the
+only one to edit. On a Meshpoint without them the plugin loads, says what is missing, and never
+touches the radio.
 
   reg.private_state_dir      directory that backups leave out and updates keep
   reg.restore_generation     value that changes whenever a backup is restored
@@ -13,9 +14,11 @@ plugin loads, says what is missing, and never touches the radio.
   ctx.private_app.remaining_budget_ms()
   ctx.private_app.node_id    our own node id
 """
+import logging
 import math
 from pathlib import Path
 
+logger = logging.getLogger(__name__)
 PRIVATE_APP = 256
 PREFIX = b"Q"
 
@@ -41,8 +44,13 @@ def airtime(size, sf, bw_khz, cr=5, preamble=16) -> float:
 
 class Host:
     def __init__(self, reg):
-        self.state_dir = getattr(reg, "private_state_dir", None)
-        self.generation = getattr(reg, "restore_generation", None)
+        self.state_dir = self.generation = None
+        try:
+            self.state_dir, self.generation = reg.private_state_dir, reg.restore_generation
+        except AttributeError:
+            pass                                 # an older Meshpoint
+        except (OSError, ValueError) as e:       # offered, but not set up or not safe
+            logger.warning("Meshpoint's private plugin storage isn't usable (%s)", type(e).__name__)
         self.receiver = None
         self.app = None
         self.radio = None
@@ -57,7 +65,7 @@ class Host:
 
     def missing(self):
         """What this Meshpoint lacks, in words, or an empty list."""
-        need = [(self.state_dir, "private plugin storage"), (self.generation, "restore detection"),
+        need = [(self.state_dir, "private plugin storage (if Meshpoint is up to date, run its installer once)"), (self.generation, "restore detection"),
                 (self._rx, "receiving PRIVATE_APP packets"), (self.app, "sending PRIVATE_APP packets")]
         return [what for have, what in need if not have]
 

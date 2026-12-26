@@ -85,6 +85,9 @@ class PqService:
         lacks = self.host.missing()
         if lacks:
             return self._set("unsupported", "This Meshpoint version doesn't offer: " + ", ".join(lacks) + ".")
+        why = self.host.no_radio()
+        if why:
+            return self._set("no_radio", why)
         path = str(self.config.get("library") or LIBRARY)
         try:
             self.lib = P.load_lib(path)
@@ -135,6 +138,9 @@ class PqService:
         have = self.host.app.remaining_budget_ms() / 1000
         if have >= need:
             return None
+        if not have:
+            return (f"can't {what}: Meshpoint has no airtime left, or its radio or channel settings changed. "
+                    "Wait, or restart Meshpoint")
         return (f"not enough airtime left to {what}: it can take {need:.0f} s and {have:.0f} s are left. "
                 "Wait, or use a faster preset")
 
@@ -212,14 +218,17 @@ class PqService:
                 try:
                     r = await self.host.app.send(frame, dest=nid, channel=int(self.config.get("channel", 0)),
                                                  hop_limit=self.config.get("hop_limit"))
-                    ok, error = r.success, str(r.error or "")
+                    # "uncertain" was handed to the radio, so only the other side can tell. If it didn't
+                    # get through, pq-mesh's own repeats run out and say so.
+                    ok, error = r.success or getattr(r, "status", "") == "uncertain", str(r.error or "")
                 except Exception as e:
                     ok, error = False, type(e).__name__
                 self.failures = 0 if ok else self.failures + 1
                 if not ok and ("duty" in error.lower() or self.failures >= 5):
                     self.failures = 0
                     await self.run(self._abort, "Meshpoint's airtime limit was reached" if "duty" in error.lower()
-                                   else "the radio isn't sending")
+                                   else f"Meshpoint isn't sending ({error or 'no reason given'}). If its radio or "
+                                        "channel settings changed, restart it")
                 # a single failed frame is like one lost in the air: pq-mesh asks for it again
             except IndexError:
                 pass

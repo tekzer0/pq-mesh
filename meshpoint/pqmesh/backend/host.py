@@ -1,17 +1,18 @@
 """Everything this plugin needs from Meshpoint, in one place. SPDX-License-Identifier: MIT
 
-The names follow the interface discussed in KMX415/meshpoint#222. Meshpoint's feat/v0.8.1 has
-the first two; receiving and sending aren't there yet, so if a name changes, this file is the
-only one to edit. On a Meshpoint without them the plugin loads, says what is missing, and never
-touches the radio.
+The names are those of Meshpoint's feat/v0.8.1 (KMX415/meshpoint#222, docs/PLUGINS.md). If one
+changes, this file is the only one to edit. On a Meshpoint without them the plugin loads, says
+what is missing, and never touches the radio.
 
   reg.private_state_dir      directory that backups leave out and updates keep
   reg.restore_generation     value that changes whenever a backup is restored
   reg.add_payload_handler(portnum, prefix, handler)
         handler(payload, from_id=, to_id=, channel=, packet_id=, rssi=, snr=), after channel checks
+  ctx.private_app            None if the radio, our node id or the channel can't be used
   ctx.private_app.send(payload, dest, channel, hop_limit) -> SendResult
-        returns only after the radio has finished sending
-  ctx.private_app.remaining_budget_ms()
+        returns only after the radio has finished sending. status is "rejected" (not sent),
+        "completed", or "uncertain" (handed to the radio, but it never said it finished)
+  ctx.private_app.remaining_budget_ms()     0 when sending isn't possible at all
   ctx.private_app.node_id    our own node id
 """
 import logging
@@ -66,8 +67,17 @@ class Host:
     def missing(self):
         """What this Meshpoint lacks, in words, or an empty list."""
         need = [(self.state_dir, "private plugin storage (if Meshpoint is up to date, run its installer once)"), (self.generation, "restore detection"),
-                (self._rx, "receiving PRIVATE_APP packets"), (self.app, "sending PRIVATE_APP packets")]
+                (self._rx, "sending and receiving PRIVATE_APP packets")]
         return [what for have, what in need if not have]
+
+    def no_radio(self):
+        """Why a Meshpoint that has everything still gave us no radio, or None."""
+        if self.app:
+            return None
+        return ("Meshpoint can't give this plugin its radio. Check that its own LoRa radio is running, that it has a "
+                "node ID, and the plugin's channel settings: any channel but the first needs both its number "
+                "(channel) and its exact name (channel_name), and no other channel may share its key. "
+                "Then restart Meshpoint.")
 
     def _on_payload(self, payload, from_id=None, to_id=None, channel=0, packet_id=None, rssi=None, snr=None):
         if self.receiver:

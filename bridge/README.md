@@ -37,3 +37,13 @@ This runs two endpoints over a simulated mesh with reordering, duplicate floods 
 ## Note
 
 The bridge (Meshtastic transport) and the Unit C6L firmware (raw LoRa, private sync word) use the same pq-mesh protocol over different radio transports, so they don't talk to each other directly yet. Running pq-mesh as a module inside Meshtastic firmware is on the roadmap.
+
+## Talking to a Meshpoint
+
+[The Meshpoint plugin](../meshpoint/pqmesh/README.md) only accepts packets addressed to it, under a channel's own key. Give the bridge its node ID:
+
+```
+python bridge/pqm_bridge.py --port COM5 --channel 0 --to !a1b2c3d4
+```
+
+Meshtastic 2.7 encrypts packets for a single node with its own PKI instead of the channel key, and refuses to send them if it doesn't know that node's public key. The firmware makes an exception for channels named `serial` or `gpio`, so use a private channel with one of those names (checked in the source of 2.7.26, `Router.cpp`). The bridge warns you if the channel won't work.

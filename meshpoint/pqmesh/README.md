@@ -2,7 +2,7 @@
 
 Post-quantum end-to-end encrypted messages between nodes, on their own admin-only dashboard page. **Experimental, and not independently audited.**
 
-**It can't send or receive on any Meshpoint yet.** It's built on plugin features agreed in [KMX415/meshpoint#222](https://github.com/KMX415/meshpoint/issues/222). Private storage and restore detection are now in Meshpoint's `feat/v0.8.1` branch, and the plugin passes its checks against that code. Receiving and sending `PRIVATE_APP` packets are still to come, so those have only been tested against stand-ins, never over the air from a Meshpoint. On a Meshpoint without all of them, it loads, says what is missing, and never uses the radio.
+**Not tried over the air from a Meshpoint yet.** It needs Meshpoint's `feat/v0.8.1` branch, which has the plugin features agreed in [KMX415/meshpoint#222](https://github.com/KMX415/meshpoint/issues/222): private storage, restore detection, and receiving and sending `PRIVATE_APP` packets. The plugin passes its checks against that code with only the radio chip simulated. On an older Meshpoint, it loads, says what is missing, and never uses the radio.
 
 ## What it does
 
@@ -25,7 +25,11 @@ cd pq-mesh && make lib && sudo make install-lib
 
 ## Settings
 
-Under `plugins.pqmesh`: `enabled`, `channel` (index, default 0), `hop_limit`, and `library` (default `/usr/local/lib/libpqm.so`).
+Under `plugins.pqmesh`: `enabled`, `channel` (index, default 0), `channel_name` (the channel's exact name, required for any channel but the first), `hop_limit` (at most Meshpoint's own), and `library` (default `/usr/local/lib/libpqm.so`). Restart Meshpoint after changing its radio, node ID or channels.
+
+## Talking to an ordinary Meshtastic node
+
+The other side can be a computer running [the bridge](../../bridge/README.md) with a Meshtastic node. Use a private channel named `serial` on both, and start the bridge with `--to` and the Meshpoint's node ID. The bridge README explains why.
 
 ## Code
 
@@ -36,4 +40,5 @@ make lib plugin
 python3 tests/test_meshpoint_plugin.py                      # simulated radio, no Meshpoint needed
 python3 tests/check_meshpoint_core.py /path/to/meshpoint    # Meshpoint's own plugin runtime and login checks
 python3 tests/check_meshpoint_storage.py /path/to/meshpoint # Meshpoint's own private storage and restore detection
+python3 tests/check_meshpoint_radio.py /path/to/meshpoint   # Meshpoint's own PRIVATE_APP transport, simulated radio chip
 ```

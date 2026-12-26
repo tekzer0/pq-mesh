@@ -359,12 +359,40 @@ class PqmNode:
 
 
 # ---------------------------------------------------------------- Meshtastic transport
+def node_num(text):
+    """!a1b2c3d4 -> node number. Raises ValueError."""
+    n = int(text.strip().lstrip("!"), 16)
+    if not 0 < n < 0xFFFFFFFF:
+        raise ValueError("not a node id")
+    return n
+
+
+def direct_problem(name, psk):
+    """Why frames to a single node wouldn't travel under this channel's own key, or None.
+    Meshtastic 2.7 uses its PKI for those (or refuses to send), except on channels with these names."""
+    if name.lower() not in ("serial", "gpio"):
+        return "Meshtastic sends packets for one node with PKI unless the channel is named 'serial' or 'gpio'"
+    h = 0
+    for b in name.encode() + bytes(psk):
+        h ^= b
+    if len(psk) in (16, 32) and h == 0:
+        return "this channel's key gives it the number Meshtastic reserves for PKI; make a new key"
+    return None
+
+
+def transmit(iface, frame, channel, to):
+    kw = {} if to is None else {"destinationId": to}
+    iface.sendData(frame, portNum=PRIVATE_APP, channelIndex=channel, wantAck=False, **kw)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--port", help="serial port of the Meshtastic node (COM5, /dev/ttyACM0)")
     g.add_argument("--host", help="IP/hostname of a Wi-Fi Meshtastic node (TCP API, port 4403)")
     ap.add_argument("--channel", type=int, default=0, help="Meshtastic channel index (default 0)")
+    ap.add_argument("--to", type=node_num, metavar="NODE",
+                    help="exchange frames with this node only (!a1b2c3d4); needed when the other side is a Meshpoint")
     ap.add_argument("--gap", type=float, default=2.0,
                     help="seconds between radio frames; ~2 for LongFast, 0.3 for ShortFast (default 2)")
     ap.add_argument("--state", default=str(Path.home() / ".pqm" / "bridge.json"), help="identity/peer file")
@@ -418,7 +446,7 @@ def main():
             f = txq.get()
             start = time.time()
             iface.queue.clear()
-            iface.sendData(f, portNum=PRIVATE_APP, channelIndex=a.channel, wantAck=False)
+            transmit(iface, f, a.channel, a.to)
             full = min(1.0, (len(f) + 24) / 224)  # short frames need less time on the air
             time.sleep(max(0.05, a.gap * (0.25 + 0.75 * full) - (time.time() - start)))
             txq.task_done()
@@ -432,6 +460,8 @@ def main():
 
     def on_receive(packet, interface):
         d = packet.get("decoded", {})
+        if a.to is not None and packet.get("from") != a.to:
+            return
         if d.get("portnum") in ("PRIVATE_APP", PRIVATE_APP) and d.get("payload"):
             node.on_frame(bytes(d["payload"]), packet.get("rxRssi"), packet.get("rxSnr"))
 
@@ -441,6 +471,11 @@ def main():
           f"this identity: {node.fp(node.pk)}")
     if node.peer_pk:
         print(f"Trusted peer: {node.fp(node.peer_pk)}")
+    if a.to is not None:
+        s = iface.localNode.channels[a.channel].settings
+        why = direct_problem(s.name, s.psk)
+        if why:
+            print(f"WARNING: a Meshpoint won't get these frames: {why}.")
     print("Type /help. Ctrl+C to quit.")
 
     def ticker():

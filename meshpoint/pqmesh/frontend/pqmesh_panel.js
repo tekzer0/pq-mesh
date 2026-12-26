@@ -107,6 +107,8 @@
             const card = el('section', { class: 'pqm-card' });
             if (s.state === 'unsupported') {
                 card.append(el('h3', {}, 'Needs a newer Meshpoint'), el('p', {}, s.reason));
+            } else if (s.state === 'no_radio') {
+                card.append(el('h3', {}, 'No radio for this plugin'), el('p', {}, s.reason));
             } else if (s.state === 'no_library') {
                 card.append(el('h3', {}, 'Install the pq-mesh library'), el('p', {}, s.reason),
                     el('pre', {}, 'git clone https://github.com/tekzer0/pq-mesh\ncd pq-mesh\nmake lib\nsudo make install-lib'),

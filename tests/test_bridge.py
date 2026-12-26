@@ -70,6 +70,22 @@ def broken(): raise OSError("disk full")
 A.save = broken; n = A.stats["tx_frames"]; A.command("/connect")
 check(A.stats["tx_frames"] == n, "refuses to call if the counter can't be saved")
 
+# ---- frames to one node (needed for Meshpoint, which ignores broadcasts) ----
+class Iface:
+    def sendData(self, data, **kw): self.last = (data, kw)
+i = Iface(); B.transmit(i, b"Qx", 0, None)
+check("destinationId" not in i.last[1], "without --to, frames are broadcast as before")
+B.transmit(i, b"Qx", 2, B.node_num("!0a341234"))
+check(i.last[1]["destinationId"] == 0x0A341234 and i.last[1]["channelIndex"] == 2 and not i.last[1]["wantAck"], "--to sends to that node only")
+def bad(v):
+    try: B.node_num(v)
+    except ValueError: return True
+check(all(map(bad, ("", "zz", "!ffffffff", "!0", "!123456789"))), "--to refuses broadcast and nonsense")
+key = bytes(31) + b"\1"
+check(B.direct_problem("Serial", key) is None and B.direct_problem("gpio", key) is None, "channels Meshtastic never switches to PKI are fine")
+check("serial" in (B.direct_problem("pqtest", key) or ""), "other channel names are explained")
+check("key" in (B.direct_problem("serial", bytes(range(32))) or ""), "a channel hash of 0 is explained")
+
 
 # ---- the same code over a slow, half-duplex, lossy radio, in simulated time ----
 class Radio:

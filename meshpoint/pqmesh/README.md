@@ -2,7 +2,7 @@
 
 Post-quantum end-to-end encrypted messages between nodes, on their own admin-only dashboard page. **Experimental, and not independently audited.**
 
-**Not tried over the air from a Meshpoint yet.** It needs Meshpoint's `feat/v0.8.1` branch, which has the plugin features agreed in [KMX415/meshpoint#222](https://github.com/KMX415/meshpoint/issues/222): private storage, restore detection, and receiving and sending `PRIVATE_APP` packets. The plugin passes its checks against that code with only the radio chip simulated. On an older Meshpoint, it loads, says what is missing, and never uses the radio.
+**Works over the air, but new.** It has run on one Meshpoint so far; the [results](#tested-over-real-radio) are below. It needs Meshpoint's `feat/v0.8.1` branch, which has the plugin features agreed in [KMX415/meshpoint#222](https://github.com/KMX415/meshpoint/issues/222): private storage, restore detection, and receiving and sending `PRIVATE_APP` packets. On an older Meshpoint, it loads, says what is missing, and never uses the radio.
 
 ## What it does
 
@@ -42,3 +42,18 @@ python3 tests/check_meshpoint_core.py /path/to/meshpoint    # Meshpoint's own pl
 python3 tests/check_meshpoint_storage.py /path/to/meshpoint # Meshpoint's own private storage and restore detection
 python3 tests/check_meshpoint_radio.py /path/to/meshpoint   # Meshpoint's own PRIVATE_APP transport, simulated radio chip
 ```
+
+## Tested over real radio
+
+2026-12-27: a SenseCAP M1 running Meshpoint `6bd47fe` and this plugin, and an M5Stack Unit C6L running stock Meshtastic 2.7.26 with [the bridge](../../bridge/README.md), in the same house. 923.875 MHz, a private channel named `serial`. Every run was a new handshake started by the C6L plus one message of about 50 characters, timed until the Meshpoint's confirmation arrived. The extra loss was added in software, in both directions, on top of whatever the radio lost.
+
+| Preset | Extra loss | Confirmed | Median | Slowest | Mean airtime, C6L / Meshpoint |
+|---|---|---|---|---|---|
+| ShortFast | 0% | 8/8 | 33 s | 64 s | 3.1 s / 2.3 s |
+| ShortFast | 10% | 6/6 | 37 s | 60 s | 2.9 s / 2.6 s |
+| ShortFast | 20% | 6/6 | 63 s | 182 s | 3.4 s / 3.3 s |
+| MediumFast | 0% | 8/8 | 20 s | 43 s | 8.1 s / 7.1 s |
+| MediumFast | 10% | 6/6 | 53 s | 66 s | 8.7 s / 7.9 s |
+| MediumFast | 20% | 6/6 | 129 s | 191 s | 9.5 s / 8.9 s |
+
+On ShortFast the Meshpoint also logged 39 damaged frames of its own, and none on MediumFast; the cause isn't known. The worst ShortFast run used 6.2 s of airtime on one side, more than the plugin's 4.5 s allowance. Airtime is calculated from the frame sizes. A handshake started by the Meshpoint was tried once and worked. LongFast hasn't been tried from a Meshpoint.

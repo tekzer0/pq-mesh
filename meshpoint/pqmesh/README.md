@@ -56,4 +56,16 @@ python3 tests/check_meshpoint_radio.py /path/to/meshpoint   # Meshpoint's own PR
 | MediumFast | 10% | 6/6 | 53 s | 66 s | 8.7 s / 7.9 s |
 | MediumFast | 20% | 6/6 | 129 s | 191 s | 9.5 s / 8.9 s |
 
-On ShortFast the Meshpoint also logged 39 damaged frames of its own, and none on MediumFast; the cause isn't known. The worst ShortFast run used 6.2 s of airtime on one side, more than the plugin's 4.5 s allowance. Airtime is calculated from the frame sizes. A handshake started by the Meshpoint was tried once and worked. LongFast hasn't been tried from a Meshpoint.
+On ShortFast the Meshpoint also logged 39 damaged frames of its own, and none on MediumFast; the cause isn't known. Airtime is calculated from the frame sizes. A handshake started by the Meshpoint on MediumFast took about 19 s.
+
+**LongFast**, 2026-12-29, same setup with another Unit C6L:
+
+| Extra loss | Confirmed | Handshake, median / worst | Message confirmed, median / worst | Mean airtime, C6L / Meshpoint | Mean frames sent, C6L / Meshpoint | Of those, sent again |
+|---|---|---|---|---|---|---|
+| 0% | 8/8 | 54 s / 236 s | 62 s / 241 s | 27.0 s / 23.8 s | 16.2 / 13.4 | 0.5 / 0 |
+| 10% | 6/6 | 114 s / 130 s | 127 s / 149 s | 30.7 s / 27.8 s | 19.0 / 16.3 | 2.8 / 1.8 |
+| 20% | 6/6 | 212 s / 237 s | 217 s / 242 s | 28.7 s / 27.8 s | 18.5 / 16.8 | 4.2 / 1.5 |
+
+No damaged frames were logged in those runs. Two more sessions failed and one took 389 s, because the Meshpoint was low on airtime and the plugin handled that badly (fixed in `dad5a0c`); they were repeated and aren't in the table. Two handshakes started by the Meshpoint took 83 s and 97 s until the message was confirmed.
+
+**Airtime allowance:** over the 60 runs in both tables, 117 of 120 per-node totals stayed within the 1.8 times a clean handshake that the plugin asks for before it starts or answers one. All three that didn't were on ShortFast, the worst at 2.6 times.

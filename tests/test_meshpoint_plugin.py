@@ -166,13 +166,18 @@ async def main():
     # airtime
     E, F = Point(air, "eeee0005", d("e"), budget=1e9, sf=11), Point(air, "ffff0006", d("f"), budget=1e9, sf=11)
     for p in (E, F): await p.svc.start(); await p.do("new_identity")
-    need = (await E.do("status"))["airtime"]["handshake"]; check(45 < need < 48, f"LongFast handshake allowance is {need} s")
+    need = (await E.do("status"))["airtime"]["handshake"]; check(53 < need < 57, f"LongFast handshake allowance is {need} s")
+    # (bytes on the air, SF, ms) as a SenseCAP M1 logged them, 2026-12-27 and 29
+    logged = [(84, 11, 1010), (41, 11, 641), (32, 11, 559), (104, 11, 1214), (104, 9, 304), (41, 7, 48), (84, 7, 78)]
+    check(hasattr(H, "charged") and all(abs(H.charged(n - 24, sf, 250) * 1000 - ms) < 1.5 for n, sf, ms in logged), "counts airtime the way Meshpoint charges it")
     await pair(E, F); E.app.left = 36; n = E.app.sent
     await E.do("send", F.nid, "too big for EU"); check(await until(lambda: _is(E, F.nid, ("too big for EU", "not confirmed"))), "36 s left: refuses to start a handshake")
     check(E.app.sent == n and "airtime" in (await E.do("status"))["contacts"][0]["note"], "nothing was sent, and it says why")
     E.app.left, F.app.left = 1e9, 20; n = F.app.sent; await E.do("send", F.nid, "hello?")
     await until(lambda: "Ignored a call" in F.svc.contacts[E.nid].note)
     check(F.app.sent == n and "airtime" in F.svc.contacts[E.nid].note, "the receiver doesn't answer without airtime either")
+    asked = E.app.kinds.count(5); await until(lambda: _more(E, asked + 2), 60)
+    check(F.app.sent == n and E.app.kinds.count(1) <= 24, "nor asks for the call to be sent again, which would waste the caller's")
     F.app.left = 1e9; check(await until(lambda: _is(E, F.nid, ("hello?", "delivered")), 60), "and answers once it has some")
     await E.do("send", F.nid, "x"); E.app.error = "Duty cycle limit reached"
     check(await until(lambda: _is(E, F.nid, ("x", "not confirmed"))) and not E.svc.txq, "limit hit midway: stops and says so"); E.app.error = None
@@ -208,6 +213,7 @@ async def main():
     print("ALL PLUGIN TESTS PASSED" if not fails else f"PLUGIN TESTS FAILED ({fails})")
 
 
+async def _more(p, n): return p.app.kinds.count(5) >= n
 async def _is(p, nid, want):
     t = await p.texts(nid)
     return t == want if isinstance(want, list) else want in t

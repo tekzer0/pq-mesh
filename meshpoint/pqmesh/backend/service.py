@@ -23,6 +23,7 @@ HELLO = [FULL] * 6 + [100]
 CALLER = [FULL] * 12 + [72, 36, 95]          # a handshake and a short text on a clean link
 CALLEE = [FULL] * 11 + [168, 41]
 WORST = 1.8                                  # covers 95% of simulated runs at 20% extra loss
+T_SYNC = 5                                   # PQM_T_SYNC: the caller asks how far we got
 
 
 class Refused(Exception):
@@ -134,7 +135,7 @@ class PqService:
 
     # ---- airtime ----
     def _too_little_air(self, sizes, what):
-        need = sum(map(self.host.air, sizes)) * (WORST if sizes is not HELLO else 1)
+        need = sum(map(self.host.cost, sizes)) * (WORST if sizes is not HELLO else 1)
         have = self.host.app.remaining_budget_ms() / 1000
         if have >= need:
             return None
@@ -158,7 +159,7 @@ class PqService:
         kind = frame[1] & 15 if len(frame) > 1 else 0
         contact = self.contacts.get(nid)
         if contact:
-            if kind == P.T_HS1:
+            if kind in (P.T_HS1, T_SYNC):  # answering a SYNC would make the caller send it all again
                 why = self._too_little_air(CALLEE, "answer a handshake")
                 if why and not contact.node.staged_at:
                     contact.note = "Ignored a call: " + why + "."
@@ -337,7 +338,7 @@ class PqService:
         s["code"] = self.me.fp(self.me.pk)
         s["node"] = node_id(self.host.app.node_id)
         s["airtime"] = dict(left=round(self.host.app.remaining_budget_ms() / 1000),
-                            handshake=round(sum(map(self.host.air, CALLER)) * WORST, 1))
+                            handshake=round(sum(map(self.host.cost, CALLER)) * WORST, 1))
         for c in self.contacts.values():
             n = c.node
             s["contacts"].append(dict(

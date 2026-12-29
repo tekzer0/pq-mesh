@@ -35,12 +35,19 @@ def node_id(value) -> str:
     return f"{n:08x}"
 
 
-def airtime(size, sf, bw_khz, cr=5, preamble=16) -> float:
+def airtime(size, sf, bw_khz, cr=5, preamble=16, slow=None) -> float:
     """Seconds on the air for a payload of `size` bytes, with Meshtastic's own overhead."""
     ts = 2**sf / (bw_khz * 1000)
-    de = 1 if ts >= 0.016 else 0
+    de = int(ts >= 0.016 if slow is None else slow)
     symbols = 8 + max(math.ceil((8 * (size + 24) - 4 * sf + 44) / (4 * (sf - 2 * de))) * cr, 0)
     return ts * (preamble + 4.25 + symbols)
+
+
+def charged(size, sf, bw_khz, cr=5, preamble=16) -> float:
+    """What Meshpoint takes off its budget for that. Its radio driver counts low data rate
+    optimization for all of SF11 and SF12, so a full LongFast frame (SF11, 250 kHz) is charged
+    2.28 s although it takes 1.91 s."""
+    return airtime(size, sf, bw_khz, cr, preamble, slow=sf >= 11)
 
 
 class Host:
@@ -85,7 +92,14 @@ class Host:
 
     path = property(lambda self: Path(self.state_dir))
 
-    def air(self, size) -> float:
+    def _radio(self):
         r = self.radio
-        cr = int(str(r.coding_rate).split("/")[-1])
-        return airtime(size, r.spreading_factor, r.bandwidth_khz, cr, r.preamble_length)
+        return r.spreading_factor, r.bandwidth_khz, int(str(r.coding_rate).split("/")[-1]), r.preamble_length
+
+    def air(self, size) -> float:
+        """How long a frame takes."""
+        return airtime(size, *self._radio())
+
+    def cost(self, size) -> float:
+        """How much of Meshpoint's airtime budget a frame uses."""
+        return charged(size, *self._radio())

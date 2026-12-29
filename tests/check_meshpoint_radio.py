@@ -25,6 +25,9 @@ from src.plugins.runtime import PluginRuntime
 from src.radio.receive_policy import ReceiveEpoch, ReceiveOrigin
 from src.transmit.duty_cycle import DutyCycleTracker
 from src.transmit.tx_service import TxService
+import importlib.util
+spec = importlib.util.spec_from_file_location("pqm_host", ROOT / "meshpoint/pqmesh/backend/host.py")
+H = importlib.util.module_from_spec(spec); spec.loader.exec_module(H)
 random.seed(7)
 fails = 0
 def check(c, name):
@@ -59,7 +62,7 @@ class Point:
         s.sent = 0; air.points.append(s)
     def transmit(s, packet, *, before_submit):          # on Meshpoint's radio thread
         frame = bytes(packet.payload[:packet.size]); t = airtime(len(frame), s.sf)
-        if not before_submit(int(t * 1000)): return -1
+        if not before_submit(int(H.charged(len(frame) - 24, s.sf, 250) * 1000)): return -1   # as the real driver counts it
         time.sleep(t); s.sent += 1; s.air.sniff.append(frame)
         for p in s.air.points:
             if p is not s and random.random() >= s.air.loss: s.loop.call_soon_threadsafe(p.hear, frame)

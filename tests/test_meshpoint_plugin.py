@@ -16,7 +16,8 @@ spec.loader.exec_module(sys.modules["pqmesh_backend"])
 import pqmesh_backend.host as H, pqmesh_backend.service as S, pqmesh_backend.store as T
 assert (back / "pqm_node.py").read_bytes() == (ROOT / "bridge/pqm_bridge.py").read_bytes(), "run `make plugin`"
 
-SPEED = 60  # simulated seconds per real one
+SPEED = 20  # simulated seconds per real one. At 60 one turn of the plugin's loops takes as long as the sender
+            # waits before repeating, so the receiver never gets to confirm and runs with losses fail at random
 random.seed(5)
 logs = []
 handler = logging.Handler(); handler.emit = lambda r: logs.append(r.getMessage())
@@ -201,14 +202,15 @@ async def main():
     await B.do("send", A.nid, "still fine"); check(await until(lambda: _is(B, A.nid, ("still fine", "delivered"))), "and texts still work")
 
     # losses
-    ok = 0
-    for i in range(12):
+    async def lossy(i):
         la = Air(0.2); x, y = Point(la, "11110001", d(f"x{i}")), Point(la, "22220002", d(f"y{i}"))
         for p in (x, y): await p.svc.start(); await p.do("new_identity")
         await pair(x, y); await x.do("send", y.nid, "lossy")
-        ok += await until(lambda: _is(x, y.nid, ("lossy", "delivered")), 40) and await y.texts(x.nid) == [("lossy", "received")]
+        good = await until(lambda: _is(x, y.nid, ("lossy", "delivered")), 60) and await y.texts(x.nid) == [("lossy", "received")]
         for p in (x, y): await p.svc.stop()
-    check(ok >= 11, f"20% loss: {ok}/12 delivered and shown once")
+        return good
+    ok = sum([bool(g) for k in range(0, 12, 4) for g in await asyncio.gather(*map(lossy, range(k, k + 4)))])
+    check(ok == 12, f"20% loss: {ok}/12 delivered and shown once")
 
     O = Point(air, "dddd0004", d("o"), old=True); await O.svc.start(); st = await O.do("status")
     check(st["state"] == "unsupported" and not list((tmp / "o").iterdir()), "today's Meshpoint: says what is missing, does nothing"); await O.svc.stop()

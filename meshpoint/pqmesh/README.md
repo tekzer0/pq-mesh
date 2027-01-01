@@ -8,7 +8,7 @@ Post-quantum end-to-end encrypted messages between nodes, on their own admin-onl
 
 - **Off by default.** Nothing is sent until an administrator enables the plugin, confirms that encryption is allowed under their local radio rules, creates an identity and presses a button.
 - **Pairing:** both sides send their key, then each types in the other's safety number. A key that changes later is shown, never accepted by itself.
-- **Airtime:** all frames go through Meshpoint's transmit service. A handshake isn't started or answered unless the remaining budget covers a bad case: about 55 s on LongFast, 14 s on MediumFast, 4.5 s on ShortFast. With a 1% duty cycle (36 s an hour), LongFast handshakes are therefore refused.
+- **Airtime:** all frames go through Meshpoint's transmit service. A handshake isn't started or answered unless the remaining budget covers a bad case: about 46 s on LongFast, 14 s on MediumFast, 4.5 s on ShortFast. Meshpoint used to charge LongFast frames too much ([#244](https://github.com/KMX415/meshpoint/pull/244) corrects that), so the plugin asks for 55 s there until it has sent a frame and seen the lower charge. With a 1% duty cycle (36 s an hour), LongFast handshakes are therefore refused.
 - **Privacy:** every route needs an administrator, reading included. Message text stays in memory: not in Meshpoint's history, notifications, logs, MQTT, upstream reports or on disk. A restart clears it.
 - **Restores:** the key, contacts and replay counters are in one file in private storage. After a backup is restored, or if that file is damaged, the plugin makes and answers no calls until an administrator creates a new identity and pairs again.
 

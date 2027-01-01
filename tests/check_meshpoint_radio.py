@@ -62,7 +62,7 @@ class Point:
         s.sent = 0; air.points.append(s)
     def transmit(s, packet, *, before_submit):          # on Meshpoint's radio thread
         frame = bytes(packet.payload[:packet.size]); t = airtime(len(frame), s.sf)
-        if not before_submit(int(H.charged(len(frame) - 24, s.sf, 250) * 1000)): return -1   # as the real driver counts it
+        if not before_submit(round(H.charged(len(frame) - 24, s.sf, 250) * 1000)): return -1   # as the real driver counts it
         time.sleep(t); s.sent += 1; s.air.sniff.append(frame)
         for p in s.air.points:
             if p is not s and random.random() >= s.air.loss: s.loop.call_soon_threadsafe(p.hear, frame)
@@ -91,6 +91,7 @@ async def until(test, sec=60):
     return False
 async def said(p, nid, text, sec=60):
     await until(lambda: _done(p, nid, text), sec); return await p.state(nid, text)
+async def _idle(p): return p.sent and not p.svc.txq and not p.svc.sending
 async def _done(p, nid, text): return await p.state(nid, text) != "sending"
 
 async def pair(a, b):
@@ -163,6 +164,14 @@ async def main():
 
     air, a, b = await two("duty", sf=11, duty=1, **ch); await pair(a, b); await a.do("send", b.nid, "x")
     check(await said(a, b.nid, "x") == "not confirmed" and not a.sent and "airtime" in await a.note(b.nid), "LongFast at 1% duty cycle: refuses to start")
+    for p in (a, b): await p.rt.stop()
+
+    # LongFast: the allowance follows what this Meshpoint charges (its driver counts too much until #244)
+    fixed = importlib.util.find_spec("src.transmit.native_airtime") is not None
+    air, a, b = await two("longfast", sf=11, **ch); await pair(a, b); before = (await a.do("status"))["airtime"]["handshake"]
+    await a.do("hello", b.nid); await until(lambda: _idle(a))
+    after = (await a.do("status"))["airtime"]["handshake"]
+    check(before == 55.1 and (46 < after < 46.6 if fixed else after == before), f"LongFast allowance {before} s, then {after} s ({'with' if fixed else 'without'} #244)")
     for p in (a, b): await p.rt.stop()
 
     # lost frames, at real speed

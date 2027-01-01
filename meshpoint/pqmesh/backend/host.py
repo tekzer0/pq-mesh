@@ -11,7 +11,8 @@ what is missing, and never touches the radio.
   ctx.private_app            None if the radio, our node id or the channel can't be used
   ctx.private_app.send(payload, dest, channel, hop_limit) -> SendResult
         returns only after the radio has finished sending. status is "rejected" (not sent),
-        "completed", or "uncertain" (handed to the radio, but it never said it finished)
+        "completed", or "uncertain" (handed to the radio, but it never said it finished).
+        airtime_ms is what it took off the budget
   ctx.private_app.remaining_budget_ms()     0 when sending isn't possible at all
   ctx.private_app.node_id    our own node id
 """
@@ -44,9 +45,10 @@ def airtime(size, sf, bw_khz, cr=5, preamble=16, slow=None) -> float:
 
 
 def charged(size, sf, bw_khz, cr=5, preamble=16) -> float:
-    """What Meshpoint takes off its budget for that. Its radio driver counts low data rate
+    """The most Meshpoint takes off its budget for that. Its radio driver counts low data rate
     optimization for all of SF11 and SF12, so a full LongFast frame (SF11, 250 kHz) is charged
-    2.28 s although it takes 1.91 s."""
+    2.28 s although it takes 1.91 s. Meshpoint corrects that since KMX415/meshpoint#244, but not
+    for every radio, so Host.charge_seen() goes by what it reports."""
     return airtime(size, sf, bw_khz, cr, preamble, slow=sf >= 11)
 
 
@@ -62,6 +64,7 @@ class Host:
         self.receiver = None
         self.app = None
         self.radio = None
+        self.corrected = False                   # does Meshpoint charge the real airtime?
         self._rx = callable(getattr(reg, "add_payload_handler", None))
         if self._rx:
             reg.add_payload_handler(PRIVATE_APP, PREFIX, self._on_payload)
@@ -102,4 +105,15 @@ class Host:
 
     def cost(self, size) -> float:
         """How much of Meshpoint's airtime budget a frame uses."""
+        if self.corrected:
+            return self.air(size) + 0.002        # it rounds up and adds 1 ms
         return charged(size, *self._radio())
+
+    def charge_seen(self, size, ms):
+        """Learn from what a frame was charged. Until then, and if in doubt, count the higher figure."""
+        if not ms:
+            return                               # not sent, or an older Meshpoint that doesn't say
+        # Our figures allow 2 or 3 bytes more overhead than there is, which can add a step of up to
+        # 66 ms. So only judge by frames where the two figures are further apart than that.
+        if charged(size, *self._radio()) - self.air(size) > 0.1:
+            self.corrected = ms / 1000 < self.air(size) + 0.005

@@ -219,6 +219,7 @@ class PqService:
                 try:
                     r = await self.host.app.send(frame, dest=nid, channel=int(self.config.get("channel", 0)),
                                                  hop_limit=self.config.get("hop_limit"))
+                    self.host.charge_seen(len(frame), getattr(r, "airtime_ms", 0))
                     # "uncertain" was handed to the radio, so only the other side can tell. If it didn't
                     # get through, pq-mesh's own repeats run out and say so.
                     ok, error = r.success or getattr(r, "status", "") == "uncertain", str(r.error or "")

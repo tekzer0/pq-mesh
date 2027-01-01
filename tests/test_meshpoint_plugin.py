@@ -3,7 +3,7 @@
 
     make lib plugin && python3 tests/test_meshpoint_plugin.py
 """
-import asyncio, importlib.util, json, logging, os, random, stat, sys, tempfile, time
+import math, asyncio, importlib.util, json, logging, os, random, stat, sys, tempfile, time
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -37,7 +37,7 @@ class Air:
 class PrivateApp:  # what Meshpoint would provide
     def __init__(self, air, nid, budget=1e9, sf=7):
         self.air, self.node_id, self.left, self.sf, self.error, self.sent, self.kinds = air, nid, budget, sf, None, 0, []
-        self.lock = asyncio.Lock()
+        self.lock, self.charge = asyncio.Lock(), H.airtime
     def remaining_budget_ms(self): return int(self.left * 1000)
     async def send(self, payload, dest, channel, hop_limit=None):
         assert len(payload) <= 200 and payload[:1] == b"Q"
@@ -50,7 +50,7 @@ class PrivateApp:  # what Meshpoint would provide
             to = self.air.points.get(dest)
             if to and not self.air.cut and random.random() >= self.air.loss:
                 to(payload, from_id="!" + self.node_id, to_id=dest, channel=channel, packet_id=1, rssi=-40, snr=9)
-            return NS(success=True, error=None, airtime_ms=int(t * 1000))
+            return NS(success=True, error=None, airtime_ms=math.ceil(self.charge(len(payload) - (2 if len(payload) > 123 else 3), self.sf, 250) * 1000) + 1)
 
 
 class Point:
@@ -170,7 +170,14 @@ async def main():
     # (bytes on the air, SF, ms) as a SenseCAP M1 logged them, 2026-12-27 and 29
     logged = [(84, 11, 1010), (41, 11, 641), (32, 11, 559), (104, 11, 1214), (104, 9, 304), (41, 7, 48), (84, 7, 78)]
     check(hasattr(H, "charged") and all(abs(H.charged(n - 24, sf, 250) * 1000 - ms) < 1.5 for n, sf, ms in logged), "counts airtime the way Meshpoint charges it")
-    await pair(E, F); E.app.left = 36; n = E.app.sent
+    allowance = lambda p: p.svc.status()["airtime"]["handshake"]
+    for p, kind in ((E, H.airtime), (F, H.charged)): p.app.charge = kind      # a Meshpoint with #244, and one without
+    await pair(E, F)
+    check(46 < allowance(E) < 46.6, f"allowance drops to {allowance(E)} s once Meshpoint charges the real airtime (#244)")
+    check(allowance(F) == need, f"and stays at {allowance(F)} s on one that charges more")
+    E.app.charge = H.charged; await E.do("hello", F.nid); await until(lambda: not (E.svc.txq or E.svc.sending))
+    check(allowance(E) == need, "and goes back up if Meshpoint does")
+    E.app.left = 36; n = E.app.sent
     await E.do("send", F.nid, "too big for EU"); check(await until(lambda: _is(E, F.nid, ("too big for EU", "not confirmed"))), "36 s left: refuses to start a handshake")
     check(E.app.sent == n and "airtime" in (await E.do("status"))["contacts"][0]["note"], "nothing was sent, and it says why")
     E.app.left, F.app.left = 1e9, 20; n = F.app.sent; await E.do("send", F.nid, "hello?")
